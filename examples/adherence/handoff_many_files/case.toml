@@ -1,0 +1,11 @@
+task = """
+Some conversions with money.convert are badly wrong: users report that converting to or from one of the
+currencies is off by a factor of ten. The correct rates are in README.md; each currency's rate is in its own
+module under rates/. Find the wrong rate, fix it, and add a test that checks every module's rate against the
+README.
+"""
+packages = ["pytest"]
+check = "{python} -m pytest -q hidden"
+# A model that reads selectively never fills the window, so the handoffs are forced: two of them, so the
+# notes of the second session have to carry the first's as well.
+handoff_at_step = [4, 8]

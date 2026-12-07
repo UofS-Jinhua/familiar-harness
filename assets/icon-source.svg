@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 256 256" role="img" aria-labelledby="title">
+  <title id="title">Familiar — Ink Fox</title>
+  <defs>
+    <linearGradient id="paper" x2=".72" y2="1">
+      <stop stop-color="#FBF5E7"/>
+      <stop offset="1" stop-color="#E6D8BA"/>
+    </linearGradient>
+    <linearGradient id="ink" x2=".76" y2="1">
+      <stop stop-color="#40453D"/>
+      <stop offset="1" stop-color="#1B2422"/>
+    </linearGradient>
+    <linearGradient id="wash" x2=".23" y2="1">
+      <stop stop-color="#8A8B72"/>
+      <stop offset="1" stop-color="#343B33"/>
+    </linearGradient>
+  </defs>
+  <rect x="3" y="3" width="250" height="250" rx="57" fill="url(#paper)"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="none" stroke="#A6946F" stroke-opacity=".48" stroke-width="1"/>
+  <path fill="#817F69" opacity=".5" d="M197 65C211 78 222 103 224 124C217 110 217 94 197 65Z"/>
+  <path fill="url(#ink)" d="M198 71C218 90 226 117 220 145C214 178 192 198 167 208C133 221 89 211 66 186C62 181 59 176 57 172C76 188 102 196 127 191C158 185 185 167 198 142C209 120 210 96 198 71Z"/>
+  <path fill="url(#wash)" opacity=".56" d="M208 87C229 123 218 171 180 196C155 213 125 216 100 205C131 211 157 204 179 188C210 164 221 123 208 87Z"/>
+  <path fill="#E8DCC1" opacity=".72" d="M205 159C191 184 172 196 145 203C169 194 190 182 205 159ZM70 181C86 193 101 197 115 198C97 199 83 193 70 181Z"/>
+  <path fill="url(#ink)" d="M53 119C53 101 52 79 47 56Q45 48 51 51L91 78C104 75 120 74 133 79C144 69 155 58 168 47Q173 43 174 49C172 70 177 95 177 113C177 137 157 158 134 172C120 180 109 180 97 173C78 162 61 144 41 137C37 135 34 135 30 136C38 132 48 128 53 119Z"/>
+  <path fill="#9B9980" opacity=".58" d="M52 57C61 66 74 74 84 81C76 82 68 87 62 94C60 79 57 67 52 57ZM169 53C160 65 150 75 142 82C150 83 158 88 165 94C164 77 167 65 169 53Z"/>
+  <path fill="#F8EBD1" d="M82 103Q83 99 89 102L115 118Q120 122 115 126L89 144Q85 146 82 142Q80 139 84 135L104 122L84 111Q80 108 82 103Z"/>
+  <path fill="#EF7358" d="M123 137L150 136L152 139L151 145L122 146L121 141Z"/>
+  <path fill="#AB4D3C" opacity=".52" d="M126 144L148 143L149 144L126 145Z"/>
+</svg>

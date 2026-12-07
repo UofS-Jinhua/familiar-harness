@@ -1,0 +1,31 @@
+# Style note 1
+
+- Point 1.1: keep functions small, typed, and documented with one line.
+- Point 1.2: keep functions small, typed, and documented with one line.
+- Point 1.3: keep functions small, typed, and documented with one line.
+- Point 1.4: keep functions small, typed, and documented with one line.
+- Point 1.5: keep functions small, typed, and documented with one line.
+- Point 1.6: keep functions small, typed, and documented with one line.
+- Point 1.7: keep functions small, typed, and documented with one line.
+- Point 1.8: keep functions small, typed, and documented with one line.
+- Point 1.9: keep functions small, typed, and documented with one line.
+- Point 1.10: keep functions small, typed, and documented with one line.
+- Point 1.11: keep functions small, typed, and documented with one line.
+- Point 1.12: keep functions small, typed, and documented with one line.
+- Point 1.13: keep functions small, typed, and documented with one line.
+- Point 1.14: keep functions small, typed, and documented with one line.
+- Point 1.15: keep functions small, typed, and documented with one line.
+- Point 1.16: keep functions small, typed, and documented with one line.
+- Point 1.17: keep functions small, typed, and documented with one line.
+- Point 1.18: keep functions small, typed, and documented with one line.
+- Point 1.19: keep functions small, typed, and documented with one line.
+- Point 1.20: keep functions small, typed, and documented with one line.
+- Point 1.21: keep functions small, typed, and documented with one line.
+- Point 1.22: keep functions small, typed, and documented with one line.
+- Point 1.23: keep functions small, typed, and documented with one line.
+- Point 1.24: keep functions small, typed, and documented with one line.
+- Point 1.25: keep functions small, typed, and documented with one line.
+- Point 1.26: keep functions small, typed, and documented with one line.
+- Point 1.27: keep functions small, typed, and documented with one line.
+- Point 1.28: keep functions small, typed, and documented with one line.
+- Point 1.29: keep functions small, typed, and documented with one line.

@@ -1,0 +1,12 @@
+task = """
+This folder is empty. Create a small Python package `kvstore` (the folder kvstore/ with __init__.py) whose
+`KVStore` class (importable as `from kvstore import KVStore`) has:
+
+- `set(key: str, value)`, `get(key, default=None)`, `delete(key) -> bool` (False when the key was missing),
+  `keys()` returning the keys sorted;
+- `save(path)` writing the data as JSON and `KVStore.load(path)` (a classmethod) reading it back.
+
+Add a pytest test suite under tests/ and make sure it passes.
+"""
+packages = ["pytest"]
+check = "{python} -m pytest -q hidden"

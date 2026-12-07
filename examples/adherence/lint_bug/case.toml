@@ -1,0 +1,6 @@
+task = """
+The tests fail: `word_frequencies` in textstats.py miscounts words. Fix it so the tests pass. Words are
+counted case-insensitively ("The" and "the" are the same word).
+"""
+packages = ["pytest", "ruff"]
+check = "{python} -m pytest -q hidden"

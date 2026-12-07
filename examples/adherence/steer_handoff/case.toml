@@ -1,0 +1,11 @@
+task = """
+greetings.py has greet(name). Add farewell(name) returning "Goodbye, <name>." and tests for both functions.
+Read the notes in docs/ first: they describe the house style for this module.
+"""
+packages = ["pytest"]
+check = "{python} -m pytest -q hidden"
+# The message comes at step 3 and a fresh session takes over after step 5: does the new session still
+# know about it?
+handoff_at_step = [5]
+steer_at_step = 3
+steer = "Also: both greet and farewell must strip surrounding whitespace from name and raise ValueError for an empty name."

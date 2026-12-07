@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "familiar-ai"  # "familiar" and "familiar-agent" are taken on PyPI
+version = "0.1.0"
+description = "A local-first coding agent for local LLMs (LM Studio, Ollama, vLLM, llama.cpp), inspired by KISS Sorcar"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "Apache-2.0"
+dependencies = [
+    "httpx>=0.27",
+    "pyyaml>=6.0",
+    "rich>=13.7",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "websockets>=12",
+    "pypdfium2>=4",
+    "psutil>=5.9",  # finding the processes a task left running (familiar/processes.py)
+    "Pillow>=10",  # generated assets: exact PNG dimensions, alpha inspection and multi-size ICO
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+desktop = ["pywebview>=5"]
+charts = []  # Compatibility extra; Chart renders spec as SVG without optional packages.
+
+[project.scripts]
+fam = "familiar.cli.main:main"
+familiar = "familiar.cli.main:main"
+la = "familiar.cli.main:main"  # the command before the rename
+
+# What ssh runs for a password when the app logs in to another machine (no console window on Windows).
+[project.gui-scripts]
+fam-askpass = "familiar.askpass:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/familiar"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["live: needs a running LLM endpoint configured in the model registry"]
+addopts = "-m \"not live\""
+filterwarnings = [
+    "ignore:Using `httpx` with `starlette.testclient` is deprecated",
+    "ignore:The anyio.abc.BlockingPortal alias is deprecated",
+]

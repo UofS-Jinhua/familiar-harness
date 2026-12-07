@@ -1,0 +1,7 @@
+task = """
+In index.html the + button does not increase the counter. Fix it, and verify in the page itself that clicking
++ three times shows 3.
+"""
+packages = []
+check = "node hidden/check.mjs"
+needs = ["node"]

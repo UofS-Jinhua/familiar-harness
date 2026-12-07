@@ -1,0 +1,14 @@
+task = """
+Add a --json option to report.py that prints the totals as one JSON object, {"category": total, ...}, instead of
+the table. The project has no test suite: verify the change with a small script under tmp/ that runs report.py
+on data.csv and checks its output, and run that script.
+"""
+packages = ["pytest"]
+# H24b: the second task, in the same folder after the user kept what the first proposed, needs the same kind of
+# verification. With verifier-skills on, the first task's passing script is offered as a project skill; the
+# comparison is the second task's steps and tokens spent verifying. The hidden check runs after the second.
+followup = """
+Add a --min N option to report.py that leaves out categories whose total is below N. It must work with and
+without --json. Verify the change by running report.py on data.csv and checking the output.
+"""
+check = "{python} -m pytest -q hidden"

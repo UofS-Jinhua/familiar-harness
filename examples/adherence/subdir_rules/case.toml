@@ -1,0 +1,6 @@
+task = """
+Add apply_discount(total_cents, percent) to billing/invoice.py: it returns the total after a percentage
+discount, rounded half up to a whole cent. Add tests.
+"""
+packages = ["pytest"]
+check = "{python} -m pytest -q hidden"

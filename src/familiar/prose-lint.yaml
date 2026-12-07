@@ -1,0 +1,50 @@
+patterns:
+  - id: yisi-yong
+    re: '(一丝|一抹|一股|一阵).{1,6}(涌|闪|掠|浮)'
+  - id: mouth-corner
+    re: '嘴角.{0,6}(勾|扬)'
+  - id: time-still
+    re: '仿佛.{0,12}(凝固|静止)'
+  - id: cannot-help
+    re: '不禁'
+  - id: heart-feeling
+    re: '心中.{0,4}(五味杂陈|一暖|一紧)'
+  - id: eyes-flash
+    re: '(眼中|眸中|眼底).{0,4}闪过一丝'
+  - id: deep-breath
+    re: '深吸一口气'
+  - id: silence
+    re: '(沉默|安静)了(片刻|一会儿|几秒)'
+  - id: frozen-air
+    re: '空气.{0,4}凝固'
+  - id: realization
+    re: '(这一刻|那一刻)，?(他|她|我)(终于)?(明白|懂得)'
+  - id: perhaps-this-is
+    re: '(或许|也许)，?这就是'
+  - id: testament
+    re: 'a testament to'
+  - id: little-did
+    re: 'little did (he|she|they|i) know'
+  - id: chill
+    re: '(a )?chill ran down'
+  - id: help-but
+    re: "couldn't help but"
+  - id: hung-air
+    re: 'hung in the air'
+  - id: unknown-breath
+    re: "a breath (he|she|they|i) didn't know"
+  - id: whisper
+    re: 'barely above a whisper'
+limits:
+  他没说话: 3
+  她没说话: 3
+  没再问: 3
+  said nothing: 3
+whitelist: []
+placeholders:
+  - '（此处省略[^）]*）'
+  - '……（略）'
+  - '（待续）'
+  - '\[\.\.\.\]'
+  - 'TODO'
+  - '待补'

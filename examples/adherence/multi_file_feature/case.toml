@@ -1,0 +1,14 @@
+task = """
+Add categories to this inventory tool:
+
+- `Item` (inventory/models.py) gets a `category: str` field, default "general".
+- `Inventory.by_category()` (inventory/store.py) returns a dict mapping each category to the total value
+  (quantity * price) of its items.
+- `render_report(inventory)` (inventory/report.py) prints the items grouped under a `## <category>` heading
+  per category, categories in alphabetical order.
+- The CLI `add` command (inventory/cli.py) takes `--category NAME`.
+
+Keep the existing tests passing and add tests for the new behaviour.
+"""
+packages = ["pytest"]
+check = "{python} -m pytest -q hidden"
