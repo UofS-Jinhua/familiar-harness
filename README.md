@@ -4,29 +4,19 @@ A coding agent in the spirit of Claude Code and Codex, built for **local LLMs**:
 
 Familiar is designed around what local serving makes expensive. The system prompt and tool definitions stay fixed within a task and the conversation is append-only, so the server can keep reusing its cached prefix; rules act only at the tail of the conversation. A check log records the tests and other checks the agent runs, a later write through the file tools marks a passing check stale, finish gates can refuse a success claim while a check fails, and when the run ends Familiar stores its own verdict (`verified`, `unverified`, `failing` or `n/a`) beside the agent's claim.
 
-## This release: `eval-freeze-3`
+## The paper and this branch
 
-This repository's tag `eval-freeze-3` is the frozen release evaluated in the paper *Familiar: Measuring the Reliability and Cost of Completion Claims in Local Coding Agents* (link to follow). Of the 390 runs reported there, the 300 Familiar runs (configurations A1, A2, A3 and A1-L1) used this code; the other 90 used mini-SWE-agent 2.4.6.
+The paper *Familiar: Measuring the Reliability and Cost of Completion Claims in Local Coding Agents* (link to follow) evaluates the frozen release at the tag **`eval-freeze-3`**. To reproduce or inspect what the paper measured, check out that tag: its README lists the configurations, and its `SHA256SUMS` shows that its code is the code of the paper's runs.
 
-- **Same code as the runs.** `SHA256SUMS` lists the SHA-256 of every file in this tag that comes unchanged from the release the runs used: all of `src/`, `frontend/` and `pyproject.toml`, and `tests/` and `scripts/` apart from the writing experiment below. Check it with `sha256sum -c SHA256SUMS`. The sums are of the files as committed, with LF line endings, as a Linux or macOS clone and GitHub's archives give them; on Windows, clone with `git clone -c core.autocrlf=false -c core.eol=lf` before checking. Only this README and `NOTICE` were rewritten for the public repository.
-- **Left out of this repository:** the development notes (`docs/`, in Chinese, with the internal plan numbers such as `H27` that some code comments still mention), notes for coding agents, the desktop-pet sprite sheets (the pet feature runs without them), and the writing experiment (`scripts/writing-bench/`, `scripts/eval_writing.py` and its test). None of these take part in a coding run.
-- **Known defects, kept as evaluated.** The paper reports them: the shell guard can fail a Bash call on a very long quoted argument, and the check log's key for a command drops a numeric argument before a spaced redirection. This tag keeps them, so that it matches the runs.
+`main` goes on from that tag. None of the following was evaluated in the paper:
 
-**The four Familiar configurations of the paper.** Each run was a headless task in the instance's SWE-bench container:
+- **The two defects the paper reports are fixed.** A very long quoted argument no longer fails the Bash call, and the check log keys a command by what it runs (`-v 2 > log` keeps its `2`).
+- **The check log follows the changes the paper suggests.** A run that tested nothing (an unknown test label, a missing script, a usage error) is not logged as a failure, and the model is told so. Checks are matched by what they test, so a corrected spelling replaces a misspelled failure. At a success claim, a failing test run is run once more on the code as it was before the task's changes; if every failing test fails there for the same reason, and that reason is the machine's (no network, a missing module, a warning raised as an error) or the test is about other code, the failure is not held against the change: finish is not refused and the verdict is at most `unverified`.
+- Smaller changes: ComfyUI workflows with newer widgets, and more desktop-pet behaviour.
 
-```bash
-FAMILIAR_RULES=<see below> FAMILIAR_TEST_COMMAND=swebench-tests \
-  fam run -w /testbed --no-worktree -y --no-subtasks -m <model> --max-steps 100 -- "<problem statement>"
-```
+**About the comparison with the original code.** For the length of one test command, the program puts the files back as they were (in a git work tree only; it refuses when it cannot rebuild them safely) and then restores the agent's version. The agent's version is copied to a temporary `familiar-baseline-*` folder first, and that folder is kept if restoring fails. If the process is killed during that command, the work tree is left on the original code and the agent's version is in that folder. `FAMILIAR_RULES=all,-original-checks` turns the comparison off.
 
-| Configuration | `FAMILIAR_RULES` |
-| --- | --- |
-| A1, optional mechanisms off | `off` |
-| A2, check-driven mid-run feedback off | `all,check-only-at-finish` |
-| A3, full | `all` |
-| A1-L1, A1 plus a published after-edit reminder delivered by a user hook | `off,user-hooks` |
-
-`FAMILIAR_TEST_COMMAND` names the test command that the `RunTests` tool runs; `swebench-tests` was a wrapper the evaluation runner placed in each container. The runner, the reminder hook, the analysis scripts and the run records are to be released separately.
+**Left out of this repository:** the development notes (`docs/`, in Chinese, with the internal plan numbers such as `H27` that some code comments still mention), notes for coding agents, the desktop-pet sprite sheets (the pet feature runs without them; point the pet folder setting at a Codex-format pet to see one), and a writing experiment.
 
 ## Requirements
 
@@ -79,6 +69,8 @@ fam run -w path/to/project "The tests fail. Find the bug and fix it without chan
 ```
 
 Everything the app writes goes into `data/` in the checkout (model registry, API keys, chat database, settings); `data/` is ignored by git. Set `FAMILIAR_HOME` to keep it somewhere else.
+
+`FAMILIAR_RULES` chooses the rules for controlled comparisons: unset enables everything, a comma-separated list is an enable list, `off` keeps only the built-in rules, and `all,-name` turns one rule or feature off.
 
 ## Tests
 

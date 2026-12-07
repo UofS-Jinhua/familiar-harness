@@ -5,6 +5,7 @@ is deliberately not used: it usually finds the WSL launcher in System32,
 which would run the command in a different operating system.
 """
 
+import errno
 import fnmatch
 import os
 import re
@@ -85,6 +86,18 @@ def find_bash() -> str:
         if candidate.is_file():
             return str(candidate)
     raise ToolError("Git Bash was not found. Install Git for Windows (https://git-scm.com/download/win).")
+
+
+def _is_link(path: Path) -> bool:
+    """Whether *path* is a symlink or a junction. A name longer than the system allows is neither: no such
+    entry can exist, and lstat raises ENAMETOOLONG instead of answering (Linux; Windows answers False). A
+    quoted ``python -c`` script or a long ``pytest -k`` expression reaches the guard as one such word."""
+    try:
+        return path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+    except OSError as error:
+        if error.errno == errno.ENAMETOOLONG:
+            return False
+        raise
 
 
 def _cd_target(target: str, cwd: Path) -> Path | None:
@@ -530,8 +543,7 @@ def outside_path(command: str, ws: Workspace) -> str | None:
                     candidate = candidate[1:]
             if candidate in ("/dev/null", "//") or candidate.startswith("-"):
                 continue
-            if "/" not in candidate and candidate not in ("..", "~") and not (cwd / candidate).is_symlink() \
-                    and not (getattr(cwd / candidate, "is_junction", lambda: False)()):
+            if "/" not in candidate and candidate not in ("..", "~") and not _is_link(cwd / candidate):
                 continue
             dest = _cd_target(candidate, cwd)
             if dest is not None and not ws.contains(dest):

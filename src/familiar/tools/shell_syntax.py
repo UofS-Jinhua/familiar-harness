@@ -74,7 +74,7 @@ def shell_words(command: str, *, powershell: bool = False) -> list[Word]:
             match = re.match(r"<<<|<<-|<<|>>|&&|\|\||[<>]&|&>>?|;;|.", command[i:])
             assert match is not None
             op = match[0]
-            words.append(Word(op, op, True))
+            words.append(Word(op, op, True, start=i))  # start: `2>` is a redirect only when nothing lies between
             delimiter = op if op in ("<<", "<<-") else None
             i += len(op)
             continue

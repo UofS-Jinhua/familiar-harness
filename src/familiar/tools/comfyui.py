@@ -30,7 +30,7 @@ UI_ONLY = {"Note", "MarkdownNote", "PrimitiveNode", "Reroute", "Fast Groups Bypa
            "Fast Groups Muter (rgthree)", "Fast Bypasser (rgthree)", "Fast Muter (rgthree)", "Bookmark (rgthree)",
            "Label (rgthree)", "PreviewAny", "PreviewImage"}  # display-only nodes need not run either
 CONTROL_VALUES = {"fixed", "increment", "decrement", "randomize"}
-VALUE_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO"}
+VALUE_TYPES = {"INT", "FLOAT", "STRING", "BOOLEAN", "COMBO", "COMFY_DYNAMICCOMBO_V3", "BOUNDING_BOXES"}
 MODE_ALWAYS, MODE_NEVER, MODE_BYPASS = 0, 2, 4
 UPLOAD_FOLDER = "familiar"
 REACH_TIMEOUT = 2.0  # seconds: a machine that is off answers nothing, and the user should hear so at once
@@ -79,6 +79,8 @@ class Preset:
     qualities: dict[str, Option] = field(default_factory=dict)
     quality_default: str = ""
     references: dict[str, tuple[str, int]] = field(default_factory=dict)  # role -> (group title, LoadImage node)
+    fixed: list[Setting] = field(default_factory=list)  # ``set``: switches a saved workflow leaves on for its demo
+    with_references: list[Setting] = field(default_factory=list)  # set only when a reference image is given
 
     @classmethod
     def load(cls, path: Path) -> "Preset":
@@ -123,7 +125,8 @@ class Preset:
             negative_text=str(spec.get("negative_text") or ""),
             seeds=[(int(n), str(i)) for n, i in spec.get("seeds") or []],
             aspects=aspects, aspect_default=aspect_default, qualities=qualities, quality_default=quality_default,
-            references=references,
+            references=references, fixed=_settings(spec.get("set"), f"{where}: set"),
+            with_references=_settings(spec.get("with_references"), f"{where}: with_references"),
         )
         preset.check()
         return preset
@@ -132,7 +135,8 @@ class Preset:
         """Every node and group the YAML names must exist in the workflow."""
         nodes = {n["id"] for n in self.workflow.get("nodes", [])}
         groups = {g.get("title") for g in self.workflow.get("groups", [])}
-        named = [self.prompt[0], *(n for n, _ in self.seeds), *(n for _, n in self.references.values())]
+        named = [self.prompt[0], *(n for n, _ in self.seeds), *(n for _, n in self.references.values()),
+                 *(n for n, _, _ in [*self.fixed, *self.with_references])]
         if self.negative:
             named.append(self.negative[0])
         for option in [*self.aspects.values(), *self.qualities.values()]:
@@ -213,21 +217,36 @@ def _widget_values(node: dict[str, Any], info: dict[str, Any]) -> dict[str, Any]
     found: dict[str, Any] = {}
     index = 0
     for name in order:
-        spec = specs.get(name)
+        spec = specs.get(name) or _dynamic_spec(specs, name)
         kind = spec[0] if spec else None
-        if not (isinstance(kind, list) or kind in VALUE_TYPES):
+        options = spec[1] if spec and len(spec) > 1 and isinstance(spec[1], dict) else {}
+        if not (isinstance(kind, list) or kind in VALUE_TYPES or (kind == "ARRAY" and options.get("socketless"))):
             continue  # a widget that saves nothing (a preview), or a socket
         if index >= len(values):
             break
-        found[name] = values[index]
+        # A list would be read as a link [node, slot]; the page wraps list values the same way.
+        found[name] = {"__value__": values[index]} if isinstance(values[index], list) else values[index]
         index += 1
-        options = spec[1] if len(spec) > 1 and isinstance(spec[1], dict) else {}
         if index < len(values) and (options.get("control_after_generate") or name in ("seed", "noise_seed")) \
                 and values[index] in CONTROL_VALUES:
             index += 1  # "randomize" after a seed is the page's own control, not an input
         if options.get("image_upload") or options.get("upload"):
             index += 1  # the upload button saves a value too
     return found
+
+
+def _dynamic_spec(specs: dict[str, Any], name: str) -> list[Any] | None:
+    """The spec of ``combo.input``, a widget a dynamic combo adds for one of its choices."""
+    parent, _, child = name.partition(".")
+    spec = specs.get(parent)
+    if not (child and spec and spec[0] == "COMFY_DYNAMICCOMBO_V3" and len(spec) > 1):
+        return None
+    for choice in spec[1].get("options") or []:
+        given = choice.get("inputs") or {}
+        found = {**(given.get("required") or {}), **(given.get("optional") or {})}.get(child)
+        if found:
+            return found
+    return None
 
 
 def to_api(workflow: dict[str, Any], object_info: dict[str, Any]) -> dict[str, Any]:
@@ -451,7 +470,7 @@ def build(preset: Preset, object_info: dict[str, Any], prompt: str, *, aspect: s
     if preset.qualities and quality not in preset.qualities:
         raise ToolError(f"quality must be one of {', '.join(preset.qualities)} for {preset.name}")
     groups: dict[str, bool] = {}
-    settings: list[Setting] = []
+    settings: list[Setting] = [*preset.fixed, *(preset.with_references if references else [])]
     for option in (preset.aspects.get(aspect), preset.qualities.get(quality)):
         if option is not None:
             groups.update(option.groups)

@@ -65,6 +65,7 @@ from familiar.agent.prompts import (
     MEMORY_CHECKS_AFTER_PREFERENCE,
     MEMORY_CHECKS_FROM_CORRECTIONS,
     MEMORY_FROM_CORRECTIONS,
+    ORIGINAL_PASSES,
     PAGE_EXPECT_HINT,
     PAGE_GONE,
     PAGE_REPLAY,
@@ -501,13 +502,16 @@ class ChecksBeforeFinish(Rule):
     builtin = True
 
     def before_finish(self, success: bool, summary: str, state: RunState) -> tuple[str, str] | None:
-        # A failure the program found by running the check again is the stale-checks rule's to report.
-        failing = [c for c in state.checks.unresolved() if c.by == "author"]
+        # A failure the program found by running the check again is the stale-checks rule's to report. Not
+        # refused over: a failure the original code shares, nor one of a script deleted since (design 2b, 2c).
+        ws = state.workspace
+        failing = [c for c in state.checks.unresolved() if c.by == "author" and not c.preexisting
+                   and (ws is None or state.checks.gone(c, ws) is None)]
         if not success or not failing:
             return None
         lines = []
         for c in failing:
-            note = ""
+            note = ORIGINAL_PASSES if c.original == "passed" else ""
             if state.checks.unrepeatable(c):
                 if c.args is not None:
                     note = PAGE_GONE
@@ -530,12 +534,14 @@ class StaleChecks(Rule):
     name = "stale-checks"
 
     def before_finish(self, success: bool, summary: str, state: RunState) -> tuple[str, str] | None:
-        if not success or not state.rerun_failed:
+        failed = [c for c in state.rerun_failed if not c.preexisting]  # the original code fails the same way
+        if not success or not failed:
             return None
-        listed = ", ".join(f"`{c.command}`" for c in state.rerun_failed)
-        replayed = any(state.checks.unrepeatable(c) for c in state.rerun_failed)
-        return (RERUN_BLOCKS_FINISH.format(runs=rerun_report(state.rerun_failed, REFUSAL_OUTPUT_CHARS))
-                + ("\n\n" + PAGE_REPLAY if replayed else ""),
+        listed = ", ".join(f"`{c.command}`" for c in failed)
+        replayed = any(state.checks.unrepeatable(c) for c in failed)
+        broke = "".join(f"\n\n`{c.command}`{ORIGINAL_PASSES}." for c in failed if c.original == "passed")
+        return (RERUN_BLOCKS_FINISH.format(runs=rerun_report(failed, REFUSAL_OUTPUT_CHARS))
+                + ("\n\n" + PAGE_REPLAY if replayed else "") + broke,
                 f"finish refused once: the program ran the checks again and {listed} failed")
 
 

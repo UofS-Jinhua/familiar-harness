@@ -169,7 +169,8 @@ def test_removed_one_shot_script_anywhere_in_project_becomes_unverified_not_fail
     """H47: a one-shot probe script (at the repo root or under tmp/) that ran and was later removed cannot be
     re-verified after a subsequent edit: downgrade failing -> unverified, never verified, preserving command,
     result, and reason. Deleting a script that failed on the current files (no write since) stays failing, and
-    a script that never existed stays failing."""
+    finish is refused over neither (design 2c: nobody can run the check again). A script that never existed
+    ran no test, so it is not logged at all (design 2a)."""
     # 1. One-shot probe at repo root (not ./tmp/) passes, then another file is edited and the probe is removed.
     (project / "app.py").write_text("x = 1\n", encoding="utf-8")
     (project / "repro.py").write_text("print('repro ok')\n", encoding="utf-8")
@@ -198,12 +199,11 @@ def test_removed_one_shot_script_anywhere_in_project_becomes_unverified_not_fail
         ("Write", {"file_path": "app.py", "content": "x = 3\n"}),
         ("Bash", {"command": "rm tmp/probe.py"}),
         FINISH,
-        ("finish", {"success": True, "summary": "fixed app.py and removed one-shot probe"}),
     ])
-    refusal = next(m["content"] for m in reversed(llm.requests[-1]["messages"]) if m["role"] == "tool")
-    assert refusal.startswith("Error: finish rejected.") and "tmp/probe.py" in refusal and "no longer exists" in refusal
-    assert result.success and result.verdict == "unverified" and result.failed_checks == []
+    assert result.success and result.steps == 5  # not refused: the probe cannot be run again
+    assert result.verdict == "unverified" and result.failed_checks == []
     assert result.unrepeatable_checks == [f"{PYTHON} tmp/probe.py"]
+    assert "no longer exists" in result.unrepeatable_reasons[f"{PYTHON} tmp/probe.py"]
 
     # 3. Anti-gaming: probe fails on the CURRENT files (no write since), author deletes it -> stays failing.
     (project / "probe_cur.py").write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
@@ -211,19 +211,21 @@ def test_removed_one_shot_script_anywhere_in_project_becomes_unverified_not_fail
         ("Bash", {"command": f"{PYTHON} probe_cur.py"}),
         ("Bash", {"command": "rm probe_cur.py"}),
         FINISH,
-        ("finish", {"success": True, "summary": "deleted it"}),
     ])
+    assert result.success and result.steps == 3  # not refused, but the verdict holds it against the files
     assert result.verdict == "failing" and result.failed_checks == [f"{PYTHON} probe_cur.py"]
 
-    # 4. A script that NEVER existed stays failing even after a later write (no temporary premise disappeared).
+    # 4. A script that NEVER existed tested nothing: not logged, so neither failing nor verified.
+    first = len(llm.requests)
     result, _ = run(llm, registry, project, [
         ("Bash", {"command": f"{PYTHON} never_existed.py"}),
         ("Read", {"file_path": "app.py"}),
         ("Write", {"file_path": "app.py", "content": "x = 4\n"}),
         FINISH,
-        ("finish", {"success": True, "summary": "done"}),
     ])
-    assert result.verdict == "failing" and result.failed_checks == [f"{PYTHON} never_existed.py"]
+    said = next(m["content"] for m in llm.requests[first + 1]["messages"] if m["role"] == "tool")
+    assert "ran no test" in said and "never_existed.py" in said
+    assert result.verdict == "unverified" and result.failed_checks == []
 
 
 def test_paired_temporary_preview_stopped_becomes_unverified(llm, registry, project):

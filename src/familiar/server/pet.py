@@ -9,6 +9,7 @@ the default places below. Without one the page animates the app's icon.
 """
 
 import json
+import random
 import re
 import threading
 import time
@@ -25,17 +26,35 @@ IDLE, THINKING, CODING, WAITING, DONE, FAILED = "idle", "thinking", "coding", "w
 SHOW_RESULT_FOR = 12.0  # seconds "done" / "failed" stays up before the pet goes back to idle
 MIN_SHOW = 1.5  # thinking and coding alternate in a fraction of a second on a fast model: show each this long
 
+# What the resting pet does on its own (the "act" of a snapshot): now and then a walk, a fidget or a stretch,
+# and a doze when no task has come for a while. The window plays them; a pet without the row just stands.
+WALK, FIDGET, STRETCH, SLEEP = "walk", "fidget", "stretch", "sleep"
+ACTS = ((WALK, 4), (FIDGET, 3), (STRETCH, 2))  # picked by weight
+IDLE_GAP = (20.0, 50.0)  # seconds of plain standing between two acts
+WALK_FOR = (2.5, 5.0)  # seconds a walk lasts
+SLEEP_AFTER = 300.0  # seconds at rest (no task, no poke) before the pet dozes off
+
 # A Codex pet sheet: 192x208 cells, 8 columns; rows by state with their frame counts and durations (ms).
+# Rows 1-2 walk (Codex's running-right / -left), 9-10 are Codex's look directions (unused here), 11 on are ours.
 CELL = (192, 208)
 ROWS: dict[str, dict[str, Any]] = {
     IDLE: {"row": 0, "durations": [280, 110, 110, 140, 140, 320]},
+    "running-right": {"row": 1, "durations": [140] * 8},
+    "running-left": {"row": 2, "durations": [140] * 8},
     "waving": {"row": 3, "durations": [140, 140, 140, 280]},
     DONE: {"row": 4, "durations": [140, 140, 140, 140, 280]},  # the "jumping" row
     FAILED: {"row": 5, "durations": [140] * 7 + [240]},
     WAITING: {"row": 6, "durations": [150] * 5 + [260]},
     CODING: {"row": 7, "durations": [120] * 5 + [220]},  # "running": active work
     THINKING: {"row": 8, "durations": [150] * 5 + [280]},  # "review"
+    STRETCH: {"row": 11, "durations": [220, 180, 260, 520, 200, 360]},
+    FIDGET: {"row": 12, "durations": [240, 200, 260, 300, 300, 260, 220, 360]},
+    SLEEP: {"row": 13, "durations": [460] * 6},
+    "poke": {"row": 14, "durations": [90, 140, 180, 220, 220, 300]},  # clicked
+    "dragged": {"row": 15, "durations": [150] * 6},  # carried by the mouse
 }
+SHEET_NAMES = {DONE: "jumping", CODING: "running", THINKING: "review"}  # a row's name in pet.json, where it differs
+CODEX_STATES = ("idle", "running-right", "running-left", "waving", "jumping", "failed", "waiting", "running", "review")
 
 # Which character a model gets: the first family whose pattern matches the model or provider name.
 FAMILIES = (
@@ -59,8 +78,9 @@ def family(*names: str) -> str | None:
 class PetTracker:
     """Folds the event stream into what the pet shows. Fed from any thread, read by the page's polls."""
 
-    def __init__(self, clock=time.monotonic) -> None:
+    def __init__(self, clock=time.monotonic, rng: random.Random | None = None) -> None:
         self._clock = clock
+        self._rng = rng or random.Random()
         self._lock = threading.Lock()
         self._state = IDLE
         self._model = ""
@@ -70,6 +90,13 @@ class PetTracker:
         self._until = 0.0  # when a finished task's done / failed gives way to idle
         self._waiting: set[str] = set()  # open approval and question ids
         self._shown, self._shown_at = IDLE, 0.0  # what snapshot() last reported, and since when
+        self._rest_since: float | None = None  # when the pet last came to rest (None: not resting)
+        self._act, self._act_until, self._next_act = "", 0.0, 0.0
+
+    def poke(self) -> None:
+        """The user clicked or carried the pet: it wakes up, and the wait for its next act starts over."""
+        with self._lock:
+            self._rest_since = None
 
     def feed(self, event: dict[str, Any]) -> None:
         kind = event.get("type")
@@ -125,8 +152,26 @@ class PetTracker:
                 state = self._shown  # let the last one finish its moment
             elif state != self._shown:
                 self._shown, self._shown_at = state, now
-            return {"state": state, "model": self._model, "provider": self._provider, "task": self._task,
-                    "tool": self._tool if state == CODING else "", "family": family(self._model, self._provider)}
+            if state != IDLE:
+                self._rest_since = None
+            return {"state": state, "act": self._idle_act(now) if state == IDLE else "", "model": self._model,
+                    "provider": self._provider, "task": self._task, "tool": self._tool if state == CODING else "",
+                    "family": family(self._model, self._provider)}
+
+    def _idle_act(self, now: float) -> str:
+        """What the resting pet does now. Stretch and fidget are played once by the window; the act is held
+        for that long so it is not picked again at once. Asleep, it stays asleep until a task or a poke."""
+        if self._rest_since is None:  # just came to rest
+            self._rest_since, self._act, self._next_act = now, "", now + self._rng.uniform(*IDLE_GAP)
+        if now - self._rest_since >= SLEEP_AFTER:
+            self._act = SLEEP
+        elif self._act and now >= self._act_until:
+            self._act, self._next_act = "", now + self._rng.uniform(*IDLE_GAP)
+        elif not self._act and now >= self._next_act:
+            self._act = self._rng.choices([a for a, _ in ACTS], [w for _, w in ACTS])[0]
+            length = self._rng.uniform(*WALK_FOR) if self._act == WALK else sum(ROWS[self._act]["durations"]) / 1000
+            self._act_until = now + length
+        return self._act
 
 
 def default_dirs() -> list[Path]:
@@ -144,8 +189,9 @@ def find_pets(folder: str | None) -> list[dict[str, Any]]:
     """The pets in *folder* (or the default places): every subfolder with a sprite sheet.
 
     ``pet.json`` is optional: ``family`` (deepseek / qwen / claude / gpt / gemini) says which models the pet is
-    for, ``name`` its label; without it the folder name is both. ``rows`` may override a state's row
-    and durations for a sheet laid out differently.
+    for, ``name`` its label; without it the folder name is both. ``states`` lists the rows the sheet has, by
+    their Codex names (jumping, running, review) or ours (stretch, fidget, sleep, poke, dragged); without it a
+    sheet has Codex's nine. ``rows`` may override a state's row and durations for a sheet laid out differently.
     """
     roots = [Path(folder).expanduser()] if folder else default_dirs()
     found: dict[str, dict[str, Any]] = {}
@@ -162,7 +208,9 @@ def find_pets(folder: str | None) -> list[dict[str, Any]]:
                     meta = json.loads((sub / "pet.json").read_text(encoding="utf-8"))
                 except (OSError, ValueError):
                     meta = {}
-            rows = {**ROWS, **{k: v for k, v in (meta.get("rows") or {}).items() if k in ROWS}}
+            listed = set(meta.get("states") or CODEX_STATES) | {IDLE}
+            rows = {k: v for k, v in {**ROWS, **{k: v for k, v in (meta.get("rows") or {}).items() if k in ROWS}}.items()
+                    if SHEET_NAMES.get(k, k) in listed}
             found[sub.name] = {"id": sub.name, "name": str(meta.get("name") or meta.get("displayName") or sub.name),
                                "family": str(meta.get("family") or family(sub.name) or ""),
                                "sheet": sheet, "cell": list(CELL), "rows": rows}
@@ -213,6 +261,11 @@ def make_pet_router(auth: Any, store: Any, tracker: PetTracker) -> APIRouter:
     def now() -> dict[str, Any]:
         enabled, state, pet = current(store, tracker)
         return {**state, "enabled": enabled, "pet": pet_view(pet)}
+
+    @router.post("/pet/poke")
+    def poke() -> dict[str, bool]:
+        tracker.poke()
+        return {"ok": True}
 
     @router.get("/pets")
     def listing() -> dict[str, Any]:

@@ -1,6 +1,7 @@
 """The desktop pet: the state it shows follows the task's events; its art comes from a folder of pets."""
 
 import json
+import random
 import sys
 import time
 
@@ -8,8 +9,8 @@ import pytest
 from fastapi.testclient import TestClient
 
 from familiar.server import create_app
-from familiar.server.pet import (CODING, DONE, FAILED, IDLE, MIN_SHOW, SHOW_RESULT_FOR, THINKING, WAITING, PetTracker,
-                                   family)
+from familiar.server.pet import (CODING, DONE, FAILED, FIDGET, IDLE, IDLE_GAP, MIN_SHOW, SHOW_RESULT_FOR, SLEEP,
+                                   SLEEP_AFTER, STRETCH, THINKING, WAITING, WALK, WALK_FOR, PetTracker, family)
 from familiar.store import Store
 
 TOKEN = "test-token"
@@ -121,6 +122,43 @@ def test_coding_names_the_tool_and_each_busy_state_shows_for_a_moment():
     assert tracker.snapshot()["state"] == WAITING
 
 
+def test_the_resting_pet_acts_now_and_then_and_dozes_off_until_poked():
+    clock = Clock()
+    tracker = PetTracker(clock, random.Random(7))
+    assert tracker.snapshot()["act"] == ""  # just came to rest: it stands a while first
+    clock.now += IDLE_GAP[1]
+    first = tracker.snapshot()["act"]
+    assert first in (WALK, FIDGET, STRETCH)
+    clock.now += WALK_FOR[1]  # longer than any act
+    assert tracker.snapshot()["act"] == ""  # then stands again
+    seen = {first}
+    for _ in range(20):
+        clock.now += IDLE_GAP[1]
+        seen.add(tracker.snapshot()["act"])
+        clock.now += WALK_FOR[1]
+        tracker.snapshot()
+        tracker.poke()  # keeps it from falling asleep
+        tracker.snapshot()
+    assert seen >= {WALK, FIDGET, STRETCH}
+
+    clock.now += SLEEP_AFTER
+    assert tracker.snapshot()["act"] == SLEEP
+    clock.now += 3600
+    assert tracker.snapshot()["act"] == SLEEP  # it sleeps on
+    tracker.poke()
+    assert tracker.snapshot()["act"] == ""  # awake, and the wait starts over
+    clock.now += SLEEP_AFTER
+    assert tracker.snapshot()["act"] == SLEEP
+
+    tracker.feed({"type": "task_started", "task": "x"})  # a task wakes it too
+    assert (tracker.snapshot()["state"], tracker.snapshot()["act"]) == (THINKING, "")
+    tracker.feed({"type": "task_finished", "success": True})
+    clock.now += SHOW_RESULT_FOR
+    assert (tracker.snapshot()["state"], tracker.snapshot()["act"]) == (IDLE, "")
+    clock.now += SLEEP_AFTER - 1
+    assert tracker.snapshot()["act"] != SLEEP  # the doze counts from the end of the task
+
+
 @pytest.mark.parametrize("names, expected", [
     (("deepseek-flash", "deepseek"), "deepseek"),
     (("qwen3.8-27b", "lmstudio"), "qwen"),
@@ -177,6 +215,19 @@ def test_pets_come_from_the_folder_the_user_picked(client, tmp_path):
     assert client.get("/api/pet", headers=AUTH).json()["enabled"] is False
 
 
+def test_a_pet_has_the_rows_its_pet_json_lists_and_can_be_poked(client, tmp_path):
+    pets = tmp_path / "pets"
+    make_pet(pets, "ours", {"family": "claude", "states": ["idle", "running", "review", "stretch", "sleep"]})
+    make_pet(pets, "codex")  # a Codex pet: its nine rows, none of ours
+    client.put("/api/settings", json={"pet_dir": str(pets)}, headers=AUTH)
+    by_id = {p["id"]: p for p in client.get("/api/pets", headers=AUTH).json()["pets"]}
+    assert set(by_id["ours"]["rows"]) == {IDLE, CODING, THINKING, STRETCH, SLEEP}
+    assert set(by_id["codex"]["rows"]) == {IDLE, "running-right", "running-left", "waving", DONE, FAILED, WAITING,
+                                           CODING, THINKING}
+    assert client.post("/api/pet/poke", headers=AUTH).json() == {"ok": True}
+    assert client.post("/api/pet/poke").status_code == 401
+
+
 def test_without_pets_the_page_gets_none(client, tmp_path):
     (tmp_path / "empty").mkdir()
     client.put("/api/settings", json={"pet_dir": str(tmp_path / "empty")}, headers=AUTH)
@@ -221,6 +272,56 @@ def test_the_windows_pet_window_shows_draws_and_hides(tmp_path):
                 break
             time.sleep(0.1)
         assert not user32.IsWindowVisible(hwnd)
+    finally:
+        window.close()
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="the native pet window is Windows only")
+def test_the_windows_pet_walks_reacts_to_a_click_and_remembers_where_it_was_carried():
+    pytest.importorskip("clr")
+    import ctypes
+    from ctypes import wintypes
+
+    from familiar.server.pet import ROWS
+    from familiar.server.petwin import ICON, WM_EXITSIZEMOVE, WM_MOVING, WM_NCLBUTTONDOWN, NativePet, per_monitor_dpi
+
+    def wait(check) -> None:
+        for _ in range(50):
+            if check():
+                return
+            time.sleep(0.1)
+        raise AssertionError("timed out")
+
+    user32 = ctypes.windll.user32
+    per_monitor_dpi(user32)  # the window's (physical) pixels
+    wait(lambda: not user32.FindWindowW("FamiliarPet", None))  # another test's window closes asynchronously
+    pet = {"id": "icon", "name": "Icon", "family": "", "sheet": ICON, "cell": [192, 208], "rows": ROWS}
+    now = {"state": IDLE, "act": "", "tool": ""}
+    pokes = []
+    window = NativePet(lambda: (now, pet), lambda: None, on_poke=lambda: pokes.append(True))
+    hwnd = user32.FindWindowW("FamiliarPet", None)
+
+    def left() -> int:
+        rect = wintypes.RECT()
+        user32.GetWindowRect(hwnd, ctypes.byref(rect))
+        return rect.left
+
+    try:
+        window.show()
+        wait(lambda: user32.IsWindowVisible(hwnd))
+        home = window.position()
+        now["act"] = WALK
+        wait(lambda: abs(left() - home[0]) > 10)  # it walks (either way)
+        assert window.position() == home  # still remembered where the user left it
+        now["act"] = ""
+
+        user32.SendMessageW(hwnd, WM_NCLBUTTONDOWN, 2, 0)  # the button is not down: the system does not move it
+        assert pokes == [True]  # a click
+        user32.SendMessageW(hwnd, WM_MOVING, 0, ctypes.byref(wintypes.RECT()))  # carried ... (it carries a RECT)
+        user32.SetWindowPos(hwnd, None, home[0] - 40, home[1] - 30, 0, 0, 0x0001 | 0x0004 | 0x0010)
+        user32.SendMessageW(hwnd, WM_EXITSIZEMOVE, 0, 0)  # ... and put down
+        assert pokes == [True, True]
+        assert window.position() == [home[0] - 40, home[1] - 30]
     finally:
         window.close()
 

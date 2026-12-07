@@ -158,6 +158,47 @@ def test_groups_and_settings_switch_parts_on_and_off():
     assert "11" not in on and on["12"]["inputs"]["images"] == ["9", 0] and on["3"]["inputs"]["value"] == "a fox"
 
 
+def test_newer_widgets_keep_their_places_and_list_values_are_not_links():
+    """A dynamic combo, a bounding-box editor and a branch's name list save values too (MOSS Image workflow)."""
+    info = {
+        "TextGenerateV2": {"input": {"required": {
+            "prompt": ["STRING", {}], "max_length": ["INT", {}],
+            "sampling_mode": ["COMFY_DYNAMICCOMBO_V3", {"options": [
+                {"key": "on", "inputs": {"required": {"temperature": ["FLOAT", {}]}}}, {"key": "off", "inputs": {}}]}]},
+            "optional": {"thinking": ["BOOLEAN", {}], "mtp": [["auto", "off"], {}]}}},
+        "CreateBoundingBoxes": {"input": {"required": {"width": ["INT", {}], "editor_state": ["BOUNDING_BOXES", {}]}}},
+        "BranchNode": {"input": {"required": {"autogrow": ["COMFY_AUTOGROW_V3", {}], "branch": ["STRING", {}],
+                                              "branch_names": ["ARRAY", {"socketless": True}]}},
+                       "input_order": {"required": ["autogrow", "branch", "branch_names"]}},
+    }
+    widget = lambda *names: [{"name": n, "type": "X", "link": None, "widget": {"name": n}} for n in names]  # noqa: E731
+    boxes = [{"x": 1, "y": 2, "width": 3, "height": 4}]
+    workflow = {"links": [], "nodes": [
+        {"id": 1, "type": "TextGenerateV2", "widgets_values": ["hi", 320, "on", 0.7, False, "auto"],
+         "inputs": widget("prompt", "max_length", "sampling_mode", "sampling_mode.temperature", "thinking", "mtp")},
+        {"id": 2, "type": "CreateBoundingBoxes", "widgets_values": [512, boxes],
+         "inputs": widget("width", "editor_state", "last_incoming")},
+        {"id": 3, "type": "BranchNode", "widgets_values": ["big", ["small", "big"]], "inputs": []},
+    ]}
+    api = to_api(workflow, info)
+    assert api["1"]["inputs"] == {"prompt": "hi", "max_length": 320, "sampling_mode": "on",
+                                  "sampling_mode.temperature": 0.7, "thinking": False, "mtp": "auto"}
+    assert api["2"]["inputs"] == {"width": 512, "editor_state": {"__value__": boxes}}
+    assert api["3"]["inputs"] == {"branch": "big", "branch_names": {"__value__": ["small", "big"]}}
+
+
+def test_a_preset_sets_switches_always_and_others_only_with_references(preset_dir):
+    (preset_dir / "test.yaml").write_text(
+        PRESET_YAML + "set: [[8, steps, 4]]\nwith_references: [[8, cfg, 3]]\n", encoding="utf-8")
+    preset = load_presets(preset_dir)[0]["test"]
+    plain = build(preset, OBJECT_INFO, "a fox")["8"]["inputs"]
+    assert (plain["steps"], plain["cfg"]) == (4, 1)
+    given = build(preset, OBJECT_INFO, "a fox", references={"character": "familiar/c.png"})["8"]["inputs"]
+    assert (given["steps"], given["cfg"]) == (4, 3)
+    (preset_dir / "test.yaml").write_text(PRESET_YAML + "set: [[99, steps, 4]]\n", encoding="utf-8")
+    assert "the workflow has no node 99" in load_presets(preset_dir)[1][0]
+
+
 def test_a_preset_builds_one_picture_with_its_choices(preset_dir):
     presets, problems = load_presets(preset_dir)
     preset = presets["test"]

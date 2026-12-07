@@ -39,9 +39,10 @@ import threading
 import time
 import tomllib
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
+from familiar.agent.baseline import Baseline, Unavailable
 from familiar.config import env
 from familiar.tools.base import ToolError
 from familiar.tools.browser import PAGE_CHECK, step_kind
@@ -58,7 +59,7 @@ from familiar.tools.shell_syntax import (
     shell_commands,
     shell_words,
 )
-from familiar.tools.testing import detect_test_command
+from familiar.tools.testing import TEST_COMMAND_ENV, detect_test_command
 from familiar.tools.workspace import Workspace
 
 INTERPRETERS = {"python", "python3", "py", "node", "deno", "bun", "tsx", "ts-node"}
@@ -89,6 +90,30 @@ REFUSAL_OUTPUT_CHARS = 1500  # of each failed rerun, in the refusal the model re
 VERIFIED, UNVERIFIED, FAILING, NOT_APPLICABLE = "verified", "unverified", "failing", "n/a"
 PAGE_EXPRESSION_CHARS = 80  # of each expression in a page check's name
 PAGE_PASSED, PAGE_FAILED = (PAGE_CHECK.format(outcome=said) for said in ("PASSED", "FAILED"))
+# What the model is told of a command that stopped before it tested anything (``did_not_run``).
+NOT_RUN_NOTE = ("\n[note: `{check}` ran no test: {reason}. It is not logged as a check, passing or failing: "
+                "correct the command and run it again.]")
+# Options that change how a runner reports, not what it tests: two runs that differ only in them are one check
+# (``subject``). With the values they take, when the value is a separate word.
+REPORTING_FLAGS = {"-v", "-vv", "-vvv", "-q", "-qq", "-s", "-x", "-b", "--verbose", "--quiet", "--exitfirst",
+                   "--failfast", "--buffer", "--no-header", "--noinput", "--no-input", "--color", "--tb",
+                   "--verbosity", "--parallel", "-n", "--durations", "--timing", "-ra", "-rA", "-rf", "-rfE",
+                   "--no-cov", "--capture"}
+FLAG_VALUES = {"-v": r"\d+", "--verbosity": r"\d+", "--parallel": r"\d+|auto", "-n": r"\d+|auto|logical",
+               "--tb": r"auto|long|short|line|native|no", "--durations": r"\d+", "--color": r"yes|no|auto",
+               "--capture": r"no|fd|sys|tee-sys"}
+# The tests a run reports as failing: unittest and Django (``FAIL: test_x (app.tests.T)``), pytest's short
+# summary (``FAILED tests/a.py::test_x - ...``, ``ERROR tests/a.py``), go and cargo.
+FAILED_TEST = re.compile(r"^(?:FAIL|ERROR): (\S+ \([\w.]+\))|^(?:FAILED|ERROR) ([^\s(]\S*)|^--- FAIL: (\S+)"
+                         r"|^test (\S+) \.\.\. FAILED|^_{3,} (\S+\.py:\w+) _{3,}$", re.MULTILINE)
+# Where a failure's report starts: pytest's ``____ test_x[1] ____`` (sympy's ``____ file.py:test_x ____``) and
+# unittest's ``FAIL: test_x (app.tests.T)`` under a line of ``=``; it ends at the next one, or at a line of ``=``.
+FAILURE_HEADER = re.compile(r"^_{3,} (.+?) _{3,}$|^(?:FAIL|ERROR): (\S+ \([\w.]+\))$", re.MULTILINE)
+# The lines of a report that say why it failed: pytest's ``E   ...``, an exception line, an internal error.
+REASON_LINE = re.compile(r"^E\s+(.+)$|^\s*((?:[\w.]+\.)?\w*(?:Error|Exception|Exit|Failure|Failed|Warning)\b(?::.*)?)$"
+                         r"|^(INTERNALERROR>.*\b\w*(?:Error|Exception)\b.*)$", re.MULTILINE)
+FAILED_LABEL = re.compile(r"^(?:ERROR|FAIL): (\S+) \(unittest\.loader\._FailedTest", re.MULTILINE)
+TESTS_RAN = re.compile(r"^Ran (\d+) tests?\b|\b(\d+) (?:passed|failed)\b", re.MULTILINE)
 
 
 @dataclass
@@ -112,6 +137,14 @@ class Check:
     premise_existed: bool = False
     bg_ports: frozenset[int] = frozenset()
     unrepeatable_reason: str = ""
+    subject: str = ""  # what it tests (``subject``): a later run of the same subject replaces this one
+    # The tests the run reported failing, each with why (``failures``): what the original code is compared on.
+    failures: dict[str, str] = field(default_factory=dict)
+    # Run once more on the code before the task's changes (``CheckLog.compare_with_original``): "passed", or
+    # "failed" when the same tests failed there too -- then the failure is not the change's (``preexisting``).
+    original: str = ""
+    preexisting: bool = False
+    original_output: str = ""  # that run's output
 
 
 @dataclass
@@ -376,12 +409,22 @@ def page_check(args: dict) -> str | None:
     return f"ViewPage {str(args.get('url') or '').strip()} expect {'; '.join(checked)}" if checked else None
 
 
+def _fd_of(previous: Word, operator: Word) -> bool:
+    """Whether *previous* is the file descriptor of the redirect *operator* (the 2 of ``2>&1``).
+
+    Only when nothing lies between them: in ``-v 2 > f`` bash passes ``2`` to the command as an argument.
+    Measured: ``runtests.py X -v 2 > log 2>&1`` was keyed as ``runtests.py X -v``, a command the agent never ran.
+    """
+    return (operator.value[:1] in "<>" and not previous.operator and previous.value.isdigit()
+            and previous.source == previous.value and previous.start + len(previous.source) == operator.start)
+
+
 def _words(group: list[Word]) -> list[str]:
     """The group's words up to its first operator (a redirect), without leading VAR=value assignments."""
-    words = []
-    for word in group:
+    words: list[str] = []
+    for index, word in enumerate(group):
         if word.operator:
-            if word.value[:1] in "<>" and words and words[-1].isdigit():
+            if words and _fd_of(group[index - 1], word):
                 words.pop()  # the 2 of 2>&1
             break
         words.append(word.value)
@@ -391,6 +434,19 @@ def _words(group: list[Word]) -> list[str]:
 
 
 PROBES = {"--version", "-V", "--help"}  # `pytest --version` asks what is installed; it checks nothing
+SHELLS = {"sh", "bash", "zsh", "dash", "env", "cmd", "powershell", "pwsh"}
+
+
+def configured_runner() -> str:
+    """The program of the test command whoever started Familiar named (``FAMILIAR_TEST_COMMAND``), or ``""``.
+
+    Measured on the freeze-3 replay: the paper's runner names a wrapper (``swebench-tests``) that no rule here
+    knew, so a run of it in Bash was no check, and no test run to compare with the original code. Not when the
+    command starts with an interpreter or a shell: those are read by the rules for them.
+    """
+    words = env(TEST_COMMAND_ENV).split()
+    name = command_name([Word(words[0], words[0])]) if words else ""
+    return "" if name in INTERPRETERS | SHELLS or re.fullmatch(r"python[\d.]*", name) else name
 
 
 def _is_check(words: list[str]) -> bool:
@@ -398,7 +454,7 @@ def _is_check(words: list[str]) -> bool:
         return False
     name = command_name([Word(w, w) for w in words])
     rest = words[1:]
-    if name in RUNNERS:
+    if name in RUNNERS or (name and name == configured_runner()):
         return True
     if name in INTERPRETERS:
         # `python -m ruff check .` is how a model runs a tool the virtualenv has: measured, 5 of 6 lint runs.
@@ -473,14 +529,96 @@ def covers(ran: str, wanted: str, root: str | Path | None = None) -> bool:
     return have == want or (want[:len(have)] == have and "&&" not in want[len(have):])
 
 
-def _find_check(command: str) -> tuple[str, bool] | None:
-    """The check *command* runs, and whether the command's exit code is the check's own.
+@dataclass
+class _Found:
+    """A check inside a command: its key, whether the command's exit code is its own, and the line the
+    command prints with its exit status (``_status_line``) with which of that line's prints is its own,
+    counted from the last one (1), or ``None`` when no printed status is its own."""
 
-    It is not when the check is piped (``| tail``: the code is tail's) or followed by ``;`` or ``||`` and
-    more commands (the code is theirs). After ``&&`` a failure still shows, so that one is taken as its own.
+    key: str
+    own: bool
+    status: tuple[str, int] | None = None
+    quiet: bool = False  # its error output goes to /dev/null (``_discards_errors``)
+
+
+def _discards_errors(group: list[Word]) -> bool:
+    """Whether *group* sends its error output to /dev/null: ``2>/dev/null``, ``&>/dev/null``, or
+    ``>/dev/null 2>&1``."""
+    to_null = False  # where standard output goes so far
+    for index, word in enumerate(group[:-1]):
+        if not word.operator:
+            continue
+        target = group[index + 1].value
+        fd = group[index - 1].value if index and _fd_of(group[index - 1], word) else "1"
+        if word.value in (">", ">>") and target == "/dev/null":
+            if fd == "2":
+                return True
+            to_null = to_null or fd == "1"
+        elif (word.value in ("&>", "&>>") and target == "/dev/null") or (
+                word.value == ">&" and fd == "2" and target == "1" and to_null):
+            return True
+    return False
+
+
+STATUS_VARIABLE = re.compile(r"^([A-Za-z_]\w*)=\"?\$\{?(?:PIPESTATUS(?:\[\d+\])?|\?)\}?\"?$")
+VARIABLE = re.compile(r"\$\{?(PIPESTATUS(?:\[\d+\])?|\?|[A-Za-z_]\w*)\}?")
+
+
+def _status_line(words: list[Word], names: set[str]) -> str:
+    """A pattern for the line ``echo ... $?`` prints, its status captured: ``a exit=<N>``. A ``printf``
+    format is not read: any ``exit: N`` is its line."""
+    if command_name(words) != "echo":
+        return PRINTED_EXIT.pattern
+    args = [w.value for w in words[1:]]
+    while args and re.fullmatch(r"-[neE]+", args[0]):
+        args = args[1:]
+    text, parts, last, captured = " ".join(args), [], 0, False
+    for match in VARIABLE.finditer(text):
+        parts.append(re.escape(text[last:match.start()]))
+        name = match.group(1)
+        status = name == "?" or name.startswith("PIPESTATUS") or name in names
+        parts.append(r"(-?\d+)" if status and not captured else ".*?")
+        captured = captured or status
+        last = match.end()
+    parts.append(re.escape(text[last:]))
+    return r"^[ \t]*" + "".join(parts) + r"[ \t\r]*$"
+
+
+def _status_echoes(groups: list[list[Word]]) -> tuple[dict[int, str], dict[int, int]]:
+    """The groups that print an exit status (``echo "exit=$?"``) with the pattern of the line each prints,
+    and for an assignment ``rc=$?`` the group that prints it later (``echo "exit=$rc"``)."""
+    names: dict[str, int] = {}
+    printed: dict[int, int] = {}
+    echoes = {}
+    for index, group in enumerate(groups):
+        words = [w for w in group if not w.operator]
+        if len(words) == 1 and (assigned := STATUS_VARIABLE.match(words[0].source)):
+            names[assigned.group(1)] = index
+            continue
+        if not words or command_name(group) not in ("echo", "printf"):
+            continue
+        text = " ".join(w.source for w in words)
+        used = [name for name in names if re.search(rf"\$\{{?{name}\b", text)]
+        if ECHOED_STATUS.search(text) or used:
+            echoes[index] = _status_line(words, set(names))
+            for name in used:
+                printed.setdefault(names[name], index)
+    return echoes, printed
+
+
+def _find_checks(command: str) -> list[_Found]:
+    """The checks *command* runs, in order, each with how its outcome can be read (``_Found``).
+
+    The exit code is a check's own when it is the last command, or followed by ``&&`` (a failure still
+    shows); not when it is piped (``| tail``: the code is tail's) or followed by ``;`` or ``||`` and more
+    commands. Its printed status is the ``echo ... $?`` that follows its pipeline after ``;`` (directly, or
+    through ``rc=$?``). Measured: ``a; echo "a exit=$?"; b; echo "b exit=$?"`` gave a's key b's status,
+    because the last printed status was taken for the first check.
     """
     prefix: list[str] = []
     groups = shell_commands(command)
+    echoes, assigned = _status_echoes(groups)
+    found = []
     for index, group in enumerate(groups):
         words = _words(group)
         separator = group[-1].separator if group else ""
@@ -493,8 +631,301 @@ def _find_check(command: str) -> tuple[str, bool] | None:
             if words and command_name([Word(words[0], words[0])]) in PACKAGE_MANAGERS:
                 words = [w for w in words if w not in QUIET_FLAGS]  # `npm run build --silent` is `npm run build`
             own = index == len(groups) - 1 or separator == "&&"
-            return " && ".join([*prefix, " ".join(_quote(w) for w in words)]), own
+            last = index  # the pipeline's last command
+            while last < len(groups) - 1 and groups[last] and groups[last][-1].separator == "|":
+                last += 1
+            after = last + 1
+            status = None
+            if after < len(groups) and groups[last][-1].separator in (";", "\n"):
+                echo = assigned.get(after, after)
+                if echo in echoes:  # its line, and how many echoes after it print a line just like it
+                    status = (echoes[echo], 1 + sum(echoes[i] == echoes[echo] for i in echoes if i > echo))
+            found.append(_Found(" && ".join([*prefix, " ".join(_quote(w) for w in words)]), own, status,
+                                _discards_errors(group)))
+    return found
+
+
+def _find_check(command: str) -> tuple[str, bool] | None:
+    """The first check *command* runs, and whether the command's exit code is its own (``_find_checks``)."""
+    found = _find_checks(command)
+    return (found[0].key, found[0].own) if found else None
+
+
+def _printed_status(found: _Found, output: str) -> int | None:
+    """The status *found*'s own echo printed: the lines its echo prints, matched from the last one back, so
+    a test's own output that looks like a status (``exit: 0`` in a log line) does not count."""
+    if found.status is None:
+        return None
+    pattern, from_end = found.status
+    printed = re.findall(pattern, output, re.MULTILINE | re.IGNORECASE)
+    return int(printed[-from_end]) if len(printed) >= from_end else None
+
+
+def _label_words(check: str) -> tuple[str, list[str]]:
+    """The program a check runs (``pytest`` for ``python -m pytest``, the script for ``python x.py``) and the
+    words after it that are not options."""
+    groups = [g for g in shell_commands(check) if _words(g)]
+    if not groups:
+        return "", []
+    words = _words(groups[-1])
+    name, rest = command_name([Word(words[0], words[0])]), words[1:]
+    if name in INTERPRETERS and rest[:1] == ["-m"] and len(rest) > 1:
+        name, rest = rest[1], rest[2:]
+    elif name in INTERPRETERS and rest and not rest[0].startswith("-"):
+        name, rest = rest[0], rest[1:]
+    return name, [w for w in rest if not w.startswith("-")]
+
+
+def _tests_ran(output: str) -> int | None:
+    """How many tests the output says ran (unittest's ``Ran N tests``, pytest's counts); ``None``: it does not say."""
+    counts = [int(a or b) for a, b in TESTS_RAN.findall(output)]
+    return sum(counts) if counts else None
+
+
+def did_not_run(check: str, output: str, code: int | None) -> str | None:
+    """Why *check* tested nothing, or ``None``: it stopped before running a test (design 2a).
+
+    Measured on SWE-bench Verified (eval-freeze-3): 12 of 28 refusals of code that already passed the hidden
+    tests named a check that could not test anything -- an unknown Django test label or module, a wrong pytest
+    path, unset ``DJANGO_SETTINGS_MODULE``. Like the shell's 127 (``NOT_FOUND``) and a ``python -m tool`` with
+    no such module (``tool_missing``), such a run says nothing about the code. Read from the output only:
+
+    * pytest's exit 4 (usage error, file or test not found) and 5 (no tests collected);
+    * ``can't open file`` / ``Cannot find module`` naming the script the check runs;
+    * an argparse usage error (exit 2 and a ``usage:`` line);
+    * unittest / Django test labels that are not modules or tests (``unittest.loader._FailedTest`` whose error
+      is ``No module named '<label>'`` or ``has no attribute '<name>'``), when nothing else failed;
+    * Django settings that are not configured, with no test run.
+
+    A label whose module exists but fails to import (a syntax error the change made) is not among them.
+    """
+    if code is None or code == 0:
+        return None
+    program, args = _label_words(check)
+    if program in ("pytest", "py.test") and code in (4, 5):
+        if code == 5:
+            return "pytest collected no tests"
+        said = re.search(r"^ERROR: (.+)$", output, re.MULTILINE)
+        return f"pytest stopped before running a test ({said.group(1).strip()[:200] if said else 'exit code 4'})"
+    for pattern in (r"can't open file '([^']+)'", r"Cannot find module '([^']+)'"):
+        for named in re.findall(pattern, output):
+            base = named.replace("\\", "/").rsplit("/", 1)[-1]
+            if base and base == program.replace("\\", "/").rsplit("/", 1)[-1]:
+                return f"there is no file `{named}`"
+    if code == 2 and re.search(r"^usage: ", output, re.MULTILINE):
+        said = re.search(r"^\S+: error: (.+)$", output, re.MULTILINE)
+        if said:
+            return f"it stopped at its usage message ({said.group(1).strip()[:200]})"
+    labels = [w for w in args if re.fullmatch(r"[A-Za-z_]\w*(?:\.\w+)*", w)]
+    missing = re.findall(r"No module named '([\w.]+)'", output)
+    attributes = re.findall(r"has no attribute '(\w+)'", output)
+    unknown = [label for label in labels
+               if any(label == m or label.startswith(m + ".") for m in missing)
+               or any(label.rsplit(".", 1)[-1] == a for a in attributes)]
+    ran = _tests_ran(output)
+    failed_labels = set(FAILED_LABEL.findall(output))
+    # A module the labels do not name failed to import, or a test module does not compile: the code is broken.
+    broken = any(not any(label == m or label.startswith(m + ".") for label in labels) for m in missing) or (
+        re.search(r"^\s*(?:SyntaxError|IndentationError)\b", output, re.MULTILINE) is not None)
+    if unknown and failed_labels and not broken:
+        summary = re.search(r"^FAILED \(([^)]*)\)", output, re.MULTILINE)
+        # `FAILED (errors=2, skipped=9, expected failures=2)`: "expected failures" are not failures.
+        counts = dict(re.findall(r"(?:^|,\s*)(\w+)=(\d+)", summary.group(1))) if summary else {}
+        named = all(any(f == label or label.rsplit(".", 1)[-1] == f for label in unknown) for f in failed_labels)
+        others = [t for t in failed_tests(output) if "unittest.loader._FailedTest" not in t]
+        if named and not others and int(counts.get("failures", 0)) == 0 and (
+                not summary or int(counts.get("errors", 0)) == len(failed_labels)):
+            return f"no test is named {', '.join(f'`{label}`' for label in unknown)}"
+    elif unknown and not ran and not broken:
+        return f"no test is named {', '.join(f'`{label}`' for label in unknown)}"
+    if "settings are not configured" in output and "DJANGO_SETTINGS_MODULE" in output and not ran:
+        return "Django's settings are not configured (DJANGO_SETTINGS_MODULE is not set)"
     return None
+
+
+TEST_PROGRAMS = {"pytest", "py.test", "unittest", "nose2", "tox"}
+TEST_SUBCOMMANDS = {"npm", "pnpm", "yarn", "bun", "deno", "cargo", "go", "dotnet", "manage.py", "django"}
+
+
+def is_test_run(check: str) -> bool:
+    """Whether *check* runs a project's tests (RunTests, pytest, unittest, Django's ``runtests.py``, sympy's
+    ``bin/test``, ``manage.py test``, ``npm test`` ...), not a script of the author's own."""
+    if check.split()[:1] == ["RunTests"]:
+        return True
+    program, args = _label_words(check)
+    base = program.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return (base in TEST_PROGRAMS or (base and base == configured_runner()) or re.fullmatch(r"(?:run_?)?tests?(?:\.py)?", base) is not None
+            or (base in TEST_SUBCOMMANDS and args[:1] == ["test"]))
+
+
+def failed_tests(output: str) -> frozenset[str]:
+    """The tests *output* reports as failing (``FAILED_TEST``); empty when it names none.
+
+    With pytest's ``short test summary info``, only the names after the last one: a test of pytest runs pytest
+    inside (``pytester``), and that inner run's summary is printed in the outer failure's report. Measured on the
+    freeze-3 replay: ``test_color_yes.py::test_this`` and the like counted as failing tests of the outer run.
+    """
+    summaries = list(re.finditer(r"^=+ short test summary info =+$", output, re.MULTILINE))
+    if summaries:
+        output = output[summaries[-1].end():]
+    return frozenset(next(g for g in match if g) for match in FAILED_TEST.findall(output))
+
+
+# A reason that says the machine, not the code, is at fault: a warning turned into an error (a deprecation on a
+# newer Python, a stale data file), no network, no permission, a module that is not installed.
+ENVIRONMENTAL = re.compile(r"\w*Warning\b|gaierror|ConnectionError|ConnectionRefused|NewConnectionError|"
+                           r"MaxRetryError|URLError|name resolution|Network is unreachable|PermissionError|"
+                           r"Permission denied|ModuleNotFoundError|No module named")
+# Words of a path that say nothing about what it is: test folders, source roots, catch-all modules.
+GENERIC_NAMES = {"", "test", "tests", "testing", "src", "lib", "core", "utils", "util", "common", "base", "tmp",
+                 "__init__", "conftest", "main"}
+
+
+def _names(path: str) -> set[str]:
+    """The specific words of a file path or test id: ``testing/test_mark.py::test_x`` -> {"mark"}."""
+    path = re.split(r"::|:(?=test)|\s", path.replace("\\", "/"), maxsplit=1)[0]
+    words = set()
+    for part in re.split(r"[/.]", path):
+        part = re.sub(r"^test_|_tests?$|^tests?_", "", part.lower())
+        if part not in GENERIC_NAMES and part not in ("py", "pyi", "js", "ts") and not part.startswith("test"):
+            words.add(part)
+    return words
+
+
+def about(test: str, changed: list[str]) -> bool:
+    """Whether *test* is about the code *changed*: its file or module shares a specific name with a changed code
+    file (``testing/test_mark.py`` and ``src/_pytest/mark/expression.py``). The package a changed file is in is
+    not specific (``sympy/core/tests/test_arit.py`` is not about ``sympy/core/evalf.py``, nor
+    ``lib/matplotlib/tests/test_pyplot.py`` about ``lib/matplotlib/axes/_base.py``), and changed tests are not code."""
+    if "(" in test:  # unittest: ``test_x (app.tests.T.test_x)`` names its module in the parentheses
+        test = test.split("(", 1)[1].rstrip(")").replace(".", "/")
+    names = _names(test)
+    for path in changed:
+        if not path.lower().endswith(CODE_SUFFIXES) or re.search(r"(^|/)tests?(/|$)|(^|/)test_", path):
+            continue
+        top = re.sub(r"^(?:src|lib)/", "", path.replace("\\", "/")).split("/", 1)[0].lower()  # the package
+        if names & (_names(path) - {top}):
+            return True
+    return False
+
+
+def same_failures(now: dict[str, str], before: dict[str, str], changed: list[str] = ()) -> bool:
+    """Whether every test failing *now* failed *before* too, for the same reason, and not because the change
+    left its own bug unfixed (design 2b).
+
+    The names alone are not enough. Measured on the freeze-3 replay: all 4 failures the change itself caused were
+    forgiven by names alone. Two of them failed the same way on both codes, too: a change that does not fix the
+    bug leaves the bug's own test failing exactly as before (``assert [] == ['test_func[None]']``). So a test that
+    fails the same way is forgiven only when the reason is the machine's (``ENVIRONMENTAL``) or the test is not
+    ``about`` the *changed* files. A test whose reason cannot be read on either side is not forgiven.
+    """
+    return bool(now) and all(
+        reason and before.get(test) == reason and (ENVIRONMENTAL.search(reason) or not about(test, changed))
+        for test, reason in now.items())
+
+
+def _reason(text: str) -> str:
+    """The lines of a failure report that say why, written one way: no addresses, temporary folders, timings."""
+    lines = []
+    for match in REASON_LINE.finditer(text):
+        line = next(g for g in match.groups() if g)
+        line = re.sub(r"0x[0-9a-fA-F]+", "0x", line)
+        line = re.sub(r"pytest-of-[^/\\\s]+[/\\]pytest-\d+", "pytest-N", line)
+        line = re.sub(r"\b\d+(?:\.\d+)?(?:s| seconds?)\b", "Ns", line)
+        line = re.sub(r"(?:/tmp|/var/folders|[A-Za-z]:\\[^'\"\s]*\\Temp)[/\\][^'\"\s:]*", "<tmp>", line)
+        lines.append(" ".join(line.split()))
+    return "\n".join(lines)
+
+
+def _report_names(test: str) -> set[str]:
+    """How a failure report names *test*: pytest's ``a.py::T::test_x[1]`` is ``T.test_x[1]`` or ``test_x[1]``
+    there, a collection error ``ERROR collecting a.py``; unittest's and sympy's ids are their own names."""
+    if "::" not in test:
+        return {test, f"ERROR collecting {test}"}
+    parts = test.split("::")
+    return {".".join(parts[1:]), parts[-1]}
+
+
+def failures(output: str) -> dict[str, str]:
+    """The tests *output* reports as failing (``failed_tests``), each with the reason its report gives
+    (``_reason``); ``""`` for one whose report is not in the output (cut, filtered, or never printed)."""
+    reports: dict[str, str] = {}
+    headers = list(FAILURE_HEADER.finditer(output))
+    for index, header in enumerate(headers):
+        end = headers[index + 1].start() if index + 1 < len(headers) else len(output)
+        fence = re.search(r"^={5,}", output[header.end():end], re.MULTILINE)
+        body = output[header.end():header.end() + fence.start()] if fence else output[header.end():end]
+        name = re.sub(r"^ERROR at (?:setup|teardown) of ", "", header.group(1) or header.group(2))  # a fixture's error
+        reports[name] = "\n".join(filter(None, (reports.get(name, ""), _reason(body))))
+    return {test: next((reports[n] for n in _report_names(test) if reports.get(n)), "")
+            for test in failed_tests(output)}
+
+
+def _place(word: str, root: Path | None) -> str:
+    """A path as a check names it, written one way: forward slashes, no ``./``, relative to *root*."""
+    path = word.replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    if root is not None:
+        top = root.as_posix().rstrip("/")
+        if path.rstrip("/") == top:
+            return ""
+        if path.startswith(top + "/"):
+            path = path[len(top) + 1:]
+    return "" if path == "." else path
+
+
+def subject(check: str, root: str | Path | None = None) -> str:
+    """What *check* tests, so that runs of it written differently are one check (design 2c).
+
+    The runner (``pytest`` for ``python -m pytest``, ``python`` and the script for a script), the options that
+    choose what runs, and its targets in any order; not options that only change the report (``-v 2``, ``-q``,
+    ``--parallel 4``, ``REPORTING_FLAGS``), nor a ``cd`` into the project folder itself. ``RunTests target``
+    is the detected test command with that target. A misspelled run that failed and the corrected one that
+    passed are then the same check, and the pass replaces the failure. Measured: ``runtests.py X -v 2`` and
+    ``cd /testbed && runtests.py X --parallel 1`` were two checks, the first one failing for good.
+    """
+    root = Path(root) if root is not None else None
+    text = check.strip()
+    if text.split()[:1] == ["RunTests"]:
+        target = text[len("RunTests"):].strip()
+        detected = detect_test_command(root) if root is not None else None
+        if detected is None:
+            return " ".join(["runtests", "|", *sorted(_place(t, root) for t in target.split())])
+        text = f"{detected} {target}".strip()
+    parts = []
+    for group in shell_commands(text):
+        words = _words(group)
+        if not words:
+            continue
+        name, rest = command_name([Word(words[0], words[0])]), words[1:]
+        if name in ("cd", "pushd"):
+            where = _place(rest[0], root) if rest else ""
+            if where:
+                parts.append(f"cd {where}")
+            continue
+        if re.fullmatch(r"python[\d.]*|py", name):
+            name = "python"
+        if name in INTERPRETERS and rest[:1] == ["-m"] and len(rest) > 1:
+            name, rest = rest[1], rest[2:]
+        elif name in INTERPRETERS and rest and not rest[0].startswith("-"):
+            name, rest = f"{name} {_place(rest[0], root)}", rest[1:]
+        options, targets, value_of = [], [], ""
+        for word in rest:
+            if value_of:
+                flag, value_of = value_of, ""
+                if re.fullmatch(FLAG_VALUES[flag], word):
+                    continue
+            flag = word.split("=", 1)[0]
+            if word.startswith("-") and len(word) > 1:
+                if flag in REPORTING_FLAGS:
+                    value_of = flag if "=" not in word and flag in FLAG_VALUES else ""
+                    continue
+                options.append(word)
+            else:
+                targets.append(_place(word, root))
+        parts.append(" ".join([name, *sorted(options), "|", *sorted(t for t in targets if t)]))
+    return " && ".join(parts)
 
 
 def is_lint(command: str) -> bool:
@@ -612,7 +1043,7 @@ def outcome(command: str, output: str) -> int | None:
 SERVERS = re.compile(r"^(\S*|\S*python[\w.]*\s+-m\s+)(uvicorn|gunicorn|hypercorn|flask\s+run|http-server|vite"
                      r"|next\s+(dev|start)|nodemon)\b"
                      r"|\b(npm|pnpm|yarn|bun)\s+(run\s+)?(dev|start|serve|preview)\b|-m\s+http\.server\b"
-                     r"|\bmanage\.py\s+runserver\b|^\s*(nohup|setsid|start)\b", re.I)
+                     r"|\bmanage\.py\s+runserver\b|^\s*(nohup|setsid|start)\b", re.IGNORECASE)
 
 
 def starts_background(command: str) -> bool:
@@ -659,11 +1090,19 @@ class CheckLog:
         # rerun from failing to unverified.
         self._bg_servers: dict[int, _BgServer] = {}
         self._stopped_ports: dict[int, str] = {}
+        # Commands that stopped before they tested anything (``did_not_run``), with why: not logged as checks.
+        self.not_run: dict[str, str] = {}
+        self.note = ""  # what the latest ``observe`` has to tell the model (``NOT_RUN_NOTE``); the agent takes it
+        # The files as they were before the agent changed them (agent/baseline.py), for
+        # ``compare_with_original``; the agent records them (``begin``, ``keep``).
+        self.baseline = Baseline()
+        self._compared: set[tuple[str, int]] = set()  # (check, writes) already run on the original code
 
     def observe(self, tool: str, args: dict, output: str, is_error: bool, step: int = 0,
                 ws: Workspace | None = None) -> Check | None:
         """Record a tool's check, including recoveries whose count another failure could hide."""
         failing = {c.command for c in self.unresolved()}
+        self.note = ""
         check = self._observe(tool, args, output, is_error, ws=ws)
         self._record_recovery(failing, step)
         return check
@@ -737,41 +1176,81 @@ class CheckLog:
             return None
         if tool == "Bash" and not is_error:
             self._observe_background(str(args.get("command") or ""), output, ws=ws)
-        target, own = "", True
+        target = ""
         if tool == "RunTests":  # it never pipes: its exit code is the tests'
             command = str(args.get("command") or "")
             target = "" if command else str(args.get("target") or "")
-            key = command or ("RunTests " + target).strip()
+            found = [_Found(command or ("RunTests " + target).strip(), True)]
         elif tool == "Bash":
             command = str(args.get("command") or "")
+            found = _find_checks(command)
             # A command the plan names as a step's check is one by that, whatever it runs (`python -c ...`).
-            declared = (" ".join(command.split()), True) if " ".join(command.split()) in self.declared else None
-            key, own = _find_check(command) or declared or ("", True)
-            self._observe_declared(command, key, output, ws=ws)
+            if not found and " ".join(command.split()) in self.declared:
+                found = [_Found(" ".join(command.split()), True)]
+            self._observe_declared(command, found[0].key if found else "", output, ws=ws)
         elif tool == "ViewPage":
             return self._observe_page(args, output)
         else:
             return None
-        if not key:
+        if not found:
             return None
         if "[stopped by the user]" in output or (is_error and tool == "RunTests" and "could not detect" in output):
             return None
-        echoed = bool(ECHOED_STATUS.search(command)) and bool(PRINTED_EXIT.search(output))
-        code = outcome(command, output)
         timed_out = "[timed out after" in output or "TIMED OUT" in output
+        tool_code = outcome("", output)
+        first = None
+        for index, each in enumerate(found):
+            # An echoed status that is not the check's own (`pytest > log; tail log; echo "exit=$?"` prints
+            # tail's) leaves its outcome unknown, for the program to settle by running it plainly.
+            printed = _printed_status(each, output)
+            code = printed if printed is not None else tool_code
+            if index and printed is None and not each.own:
+                continue  # a later check's outcome is logged only when it is known
+            check = self._record(each.key, code, own=each.own or printed is not None, timed_out=timed_out,
+                                 output=output, target=target, ws=ws, alone=len(found) == 1, quiet=each.quiet)
+            first = first or check
+        return first
+
+    def _record(self, key: str, code: int | None, own: bool, timed_out: bool, output: str, target: str,
+                ws: Workspace | None, alone: bool, quiet: bool = False) -> Check | None:
+        """Log one run of the check *key*: *code* is its exit code when *own*, else the tool's.
+
+        A ``python -m tool`` that failed without a word, its errors sent to /dev/null, may be a tool that is
+        not installed (``tool_missing`` cannot tell): its outcome is left unknown, so the program runs it
+        plainly (``refresh``, H25c) and drops it if so."""
         if (code is None and not timed_out) or code == NOT_FOUND or tool_missing(key, output):
             return None  # refused, no verdict to record, or the command does not exist here
-        earlier = self._checks.pop(key, None)  # popped: the dict keeps the most recently run last
-        passed = (code == 0 and not timed_out) if own or echoed or timed_out else None
+        reason = did_not_run(key, output, code) if own and not timed_out else None
+        if reason is not None:
+            self.not_run[key] = reason
+            self.note += NOT_RUN_NOTE.format(check=key, reason=reason)
+            return None
+        root = ws.root if ws is not None else None
+        about = subject(key, root)
+        earlier = self._earlier(key, about)
+        passed = (code == 0 and not timed_out) if own or timed_out else None
+        if passed is False and quiet and " -m " in f" {key} " and not TOOL_EXIT.sub("", output).strip():
+            passed = None
         script_missing = (ws is not None and _missing_script(key, ws) is not None) or (
             passed is False and _MISSING_SCRIPT_OUTPUT.search(output) is not None)
         premise_existed = bool(passed is True or (earlier and earlier.premise_existed) or not script_missing)
         bg_ports = self._active_bg_ports() | (earlier.bg_ports if earlier else frozenset())
         check = Check(key, passed=passed, exit_code=code if passed is not None else None,
                       runs=earlier.runs + 1 if earlier else 1, target=target, writes=self.writes,
-                      premise_existed=premise_existed, bg_ports=bg_ports)
+                      premise_existed=premise_existed, bg_ports=bg_ports, subject=about,
+                      failures=failures(output) if alone and passed is False else {})
         self._checks[key] = check
         return check
+
+    def _earlier(self, key: str, about: str) -> Check | None:
+        """The logged run this one replaces: the same command, or another that tests the same (``subject``).
+        Popped: the log keeps the most recently run last."""
+        earlier = self._checks.pop(key, None)
+        if earlier is None and about:
+            same = next((k for k, c in self._checks.items() if c.args is None and c.subject == about), None)
+            if same is not None:
+                earlier = self._checks.pop(same)
+        return earlier
 
     def _observe_declared(self, command: str, main: str, output: str, ws: Workspace | None = None) -> None:
         """Record the plan's step checks that ran as one part of a longer command (H2a).
@@ -791,7 +1270,7 @@ class CheckLog:
             words: list[Word] = []  # up to a redirect
             for word in group:
                 if word.operator:
-                    if word.value[:1] in "<>" and words and words[-1].value.isdigit():
+                    if words and _fd_of(words[-1], word):
                         words.pop()  # the 2 of 2>&1
                     break
                 words.append(word)
@@ -854,9 +1333,13 @@ class CheckLog:
         disappeared after the check ran on older files (the one-shot probe script was deleted, or a temporary
         background preview server it relied on was explicitly stopped by the author). Never turns a failing
         check into ``verified`` -- ``verdict()`` still sees it in ``unresolved()`` and returns ``unverified``.
+        Nor does a failure that the code before the task's changes shares (``preexisting``): it says nothing
+        about the change either.
         """
         if check.passed is not False:
             return False
+        if check.preexisting:
+            return True
         if check.args is not None:
             served = str((check.args or {}).get("url") or "").lower().startswith(("http://", "https://"))
             return self.stale(check) or (check.by == "program" and served)
@@ -890,6 +1373,112 @@ class CheckLog:
     def failing(self) -> list[Check]:
         """The failures the program lays on the files as they are: ``unresolved`` but the unrepeatable."""
         return [c for c in self.unresolved() if not self.unrepeatable(c)]
+
+    @staticmethod
+    def gone(check: Check, ws: Workspace) -> str | None:
+        """The script a shell check ran that existed then and has been deleted since, or ``None`` (design 2c).
+
+        Finish is not refused over it: the check cannot be run again, by the model or the program. Whether
+        the verdict forgives it is ``unrepeatable``'s: only when it failed on older files (H47).
+        """
+        if check.args is not None or not check.premise_existed:
+            return None
+        return _missing_script(check.command, ws)
+
+    def compare_with_original(self, ws: Workspace, stop_event: threading.Event | None = None,
+                              deadline: float | None = None) -> list[Check]:
+        """Run each failing test check once more on the code before the task's changes (design 2b).
+
+        For a test run (``is_test_run``) that failed on the files as they are (not by timing out): first, when
+        the author ran it, run it plainly on the same files (``_inspect``): measured on SWE-bench, its runs were mostly
+        filtered (``| grep ^ERROR``, ``| tail -3``), so its output may not show which tests failed or that the
+        run tested nothing (``did_not_run``: it is then dropped). Then, with the failing tests named, run it on
+        the original code (``Baseline``): when the same tests fail there too, the failure is ``preexisting`` --
+        not the change's, so finish is not refused over it and the verdict is ``unverified`` at worst, never
+        ``verified``. When it passes there, ``original`` says so, and the refusal tells the model that its
+        change broke it.
+
+        A script check never qualifies: a reproduction script fails on the original code by design, so a run
+        that still fails would look pre-existing exactly when the fix did not work. A test the task added or
+        changed is reverted with the rest, so it does not fail the same way there.
+
+        Within ``RERUN_TIMEOUT`` each and *deadline* in all (finish passes what ``REFRESH_SECONDS`` leaves after
+        ``refresh``); once per check and count of writes. Not while something the task started keeps running
+        (a server that reloads would serve the original code), nor where ``Baseline`` cannot rebuild it.
+        Returns the checks it ran on the original code.
+        """
+        if not self.enabled:
+            return []
+        # Not one that ran out of time: running it twice more would take the whole budget and still not finish.
+        due = [c for c in self.failing() if c.args is None and c.exit_code is not None and is_test_run(c.command)
+               and "TIMED OUT" not in c.output and not self.stale(c) and (c.command, c.writes) not in self._compared
+               and self.gone(c, ws) is None]
+        if not due or ws.background.running():
+            return []
+        deadline = deadline if deadline is not None else time.monotonic() + REFRESH_SECONDS
+        compared = []
+        for check in due[-MAX_RERUNS:]:
+            command = self._runnable(check, ws)
+            if command is None:
+                continue
+            self._compared.add((check.command, check.writes))
+            left = deadline - time.monotonic()
+            if left <= 1 or (stop_event is not None and stop_event.is_set()):
+                break
+            if check.by == "author" and not self._inspect(check, command, ws, min(RERUN_TIMEOUT, left), stop_event):
+                continue
+            left = deadline - time.monotonic()
+            if not check.failures or self.baseline.why_not or left <= 1 or (
+                    stop_event is not None and stop_event.is_set()):
+                continue
+            try:
+                with self.baseline.swapped() as reverted:
+                    output, code, status = run_command(command, ws, min(RERUN_TIMEOUT, left), stop_event=stop_event)
+            except Unavailable:
+                continue  # nothing was changed
+            if status != "ok" or not reverted:
+                continue
+            before = failures(output) if code != 0 else {}
+            if code == 0:
+                check.original = "passed"
+            elif same_failures(check.failures, before, reverted) and did_not_run(command, output, code) is None:
+                check.original, check.preexisting = "failed", True
+                check.unrepeatable_reason = (f"the same {len(check.failures)} failing test(s) fail the same way on "
+                                             "the code before this task's changes")
+            else:
+                check.original = "differs"
+            check.original_output = (
+                f"$ {command}   # on the code before this task's changes ({len(reverted)} file(s) put back)\n"
+                f"[{'PASSED' if code == 0 else 'FAILED'} · exit code {code}]\n"
+                f"{truncate_middle(output.rstrip(), RERUN_OUTPUT_CHARS) or '(no output)'}")
+            compared.append(check)
+        return compared
+
+    def _inspect(self, check: Check, command: str, ws: Workspace, timeout: float,
+                 stop_event: threading.Event | None) -> bool:
+        """Run the author's failed *check* plainly on the same files, for its whole output; ``True`` when it
+        failed again, now with the tests it names (``failed_tests``). One that turns out to test nothing is
+        dropped from the log, as at ``observe``; one that passes is the program's pass."""
+        output, code, status = run_command(command, ws, timeout, stop_event=stop_event)
+        if status != "ok":
+            return False
+        if code == NOT_FOUND or tool_missing(command, output):
+            self._checks.pop(check.command, None)
+            self.missing.add(" ".join(command.split()))
+            return False
+        reason = did_not_run(command, output, code)
+        if reason is not None:
+            self._checks.pop(check.command, None)
+            self.not_run[check.command] = reason
+            return False
+        check.runs += 1
+        check.output = (f"$ {command}\n[{'PASSED' if code == 0 else 'FAILED'} · exit code {code}]\n"
+                        f"{truncate_middle(output.rstrip(), RERUN_OUTPUT_CHARS) or '(no output)'}")
+        if code == 0:
+            check.passed, check.exit_code, check.by, check.failures = True, 0, "program", {}
+            return False
+        check.exit_code, check.failures = code, failures(output)
+        return True
 
     def wrote(self, path: str = "") -> None:
         """A file was written: every result so far is about files that have since changed."""
@@ -966,7 +1555,14 @@ class CheckLog:
             self.missing.add(" ".join(command.split()))
             return None, MISSING
         key = (_find_check(command) or (" ".join(command.split()), True))[0]
-        earlier = self._checks.pop(key, None)
+        reason = did_not_run(key, output, code) if status == "ok" else None
+        if reason is not None:
+            why = f"as written it runs no test: {reason}"
+            self.not_run[key] = reason
+            self.blocked[" ".join(command.split())] = why
+            return None, why
+        about = subject(key, ws.root)
+        earlier = self._earlier(key, about)
         said = f"TIMED OUT after {RERUN_TIMEOUT}s" if status == "timeout" else "PASSED" if code == 0 else "FAILED"
         script_missing = _missing_script(key, ws) is not None or (
             said != "PASSED" and _MISSING_SCRIPT_OUTPUT.search(output) is not None)
@@ -976,7 +1572,8 @@ class CheckLog:
                       writes=self.writes, by="program",
                       output=f"$ {command}\n[{said} · exit code {code}]\n"
                              f"{truncate_middle(output.rstrip(), RERUN_OUTPUT_CHARS) or '(no output)'}",
-                      premise_existed=premise_existed, bg_ports=bg_ports)
+                      premise_existed=premise_existed, bg_ports=bg_ports, subject=about,
+                      failures=failures(output) if said == "FAILED" else {})
         self._checks[key] = check
         return check, ""
 
@@ -1020,6 +1617,11 @@ class CheckLog:
             self._checks.pop(check.command, None)
             self.missing.add(" ".join(command.split()))
             return False
+        reason = did_not_run(command, output, code) if status == "ok" else None
+        if reason is not None:  # run plainly, it tests nothing (a hidden `pytest x | tail` with no such file)
+            self._checks.pop(check.command, None)
+            self.not_run[check.command] = reason
+            return False
         if status != "timeout" and code != 0:
             stopped_port = self._stopped_server_port(check, command, output, code)
             if stopped_port is not None:
@@ -1029,7 +1631,8 @@ class CheckLog:
         said = f"TIMED OUT after {timeout:.0f}s" if status == "timeout" else "PASSED" if code == 0 else "FAILED"
         check.passed, check.exit_code = said == "PASSED", code
         check.runs, check.writes, check.by = check.runs + 1, self.writes, "program"
-        check.unrepeatable_reason = ""
+        check.unrepeatable_reason, check.original, check.preexisting, check.original_output = "", "", False, ""
+        check.failures = failures(output) if said == "FAILED" else {}
         check.output = (f"$ {command}\n[{said} · exit code {code}]\n"
                         f"{truncate_middle(output.rstrip(), RERUN_OUTPUT_CHARS) or '(no output)'}")
         return True

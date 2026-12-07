@@ -109,7 +109,7 @@ class DesktopPet:
             from familiar.server.petwin import NativePet
 
             self._native = NativePet(self._now, open_main, position,
-                                     on_dismiss=lambda: self._change({"pet_enabled": False}))
+                                     on_dismiss=lambda: self._change({"pet_enabled": False}), on_poke=tracker.poke)
             self.window = None
         else:
             import webview

@@ -185,6 +185,27 @@ def test_redirect_over_a_tracked_file_is_an_edit():
     assert file_tool_substitute("python gen.py > new.json", tracked) is None
 
 
+_LONG_SCRIPT = "from sympy import ring, ZZ\nR, x, y, z = ring('x,y,z', ZZ)\n" + "f = 3*x**2*y - x*y*z + 7*z**3 + 1\n" * 12
+_LONG_K = " or ".join(f"test_case_number_{i}" for i in range(30))
+
+
+@pytest.mark.parametrize("command", [
+    f'python -c "{_LONG_SCRIPT}"',
+    f'python -m pytest -k "{_LONG_K}" tests/test_requests.py',
+])
+def test_a_word_too_long_for_a_file_name_is_not_a_crash(project, command):
+    """Found in the paper's runs (eval-freeze-3, Linux): a quoted script or -k expression over 255 bytes is one
+    word, the guard asked lstat whether it named a link in the project, and lstat raised ENAMETOOLONG, so the
+    Bash tool crashed and the command never ran. No such entry can exist: the word is no path."""
+    from familiar.tools.shell import outside_path
+
+    assert len(_LONG_SCRIPT) > 255 and len(_LONG_K) > 255
+    ws = Workspace(project)
+    assert outside_path(command, ws) is None
+    guard_command(command, ws, None)
+    assert outside_path(f"{command} && cat /etc/hostname", ws) == "/etc/hostname"
+
+
 @pytest.mark.parametrize("space", ["\u00a0", "\v", "\f"])
 def test_other_whitespace_is_part_of_a_bash_word_and_splits_a_powershell_one(space):
     """Found in review: the inner loop stopped at any whitespace, the outer one skipped only spaces, tabs and

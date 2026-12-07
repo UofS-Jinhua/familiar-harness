@@ -38,7 +38,8 @@ from familiar.agent.context_parts import ContextParts
 from familiar.agent.conversation import Conversation
 from familiar.agent.escapes import TaskStart
 from familiar.agent.checks import (
-    MAX_RERUNS, NOT_APPLICABLE, UNVERIFIED, VERIFIED, Check, CheckLog, covers, hidden_note, rerun_report,
+    MAX_RERUNS, NOT_APPLICABLE, REFRESH_SECONDS, UNVERIFIED, VERIFIED, Check, CheckLog, covers, hidden_note,
+    rerun_report,
 )
 from familiar.agent.handoff import (
     FAILED, OUT_OF_CONTEXT, STOPPED, accumulate_notes, facts, note_comparison, note_corrections, render_corrections,
@@ -664,6 +665,8 @@ class Agent:
         self.max_steps = self._original_max_steps
         self._progress: deque[tuple[int, int, int]] = deque(maxlen=PROGRESS_WINDOW)
         self.checks.last_recovery_step = 0
+        if self.mode == "code" and not self.read_only and feature("original-checks"):
+            self.checks.baseline.begin(self.workspace.root)  # the files as the agent found them (agent/baseline.py)
         self._plan_step = 0
         self.rules.new_run()
         self._remember = []
@@ -1303,6 +1306,7 @@ class Agent:
         refuses the finish whatever the checks say.
         """
         state = self._state(conversation, implicit)
+        started = time.monotonic()
         if success and not state.steering_pending and self.rules.has("stale-checks", state):
             steps = tuple(s.check for s in self._plan.steps if s.check) if self._plan is not None else ()
             ran = self.checks.refresh(self.workspace, self.stop_event, first=steps, step=self._steps)
@@ -1313,6 +1317,17 @@ class Agent:
                 state.rerun_failed = [c for c in ran if not c.passed]
                 self._emit("checks_rerun", output=rerun_report(ran), count=len(ran),
                            failed=len(state.rerun_failed), at="finish")
+        if success and not state.steering_pending and not self.read_only and feature("original-checks"):
+            # A failure the code before the task's changes shares is not the change's (design 2b), within
+            # what REFRESH_SECONDS leaves after the reruns above.
+            compared = self.checks.compare_with_original(self.workspace, self.stop_event,
+                                                         deadline=started + REFRESH_SECONDS)
+            if compared:
+                self._emit("checks_rerun", output=rerun_report([Check(c.command, None, None, output=c.original_output)
+                                                                for c in compared]),
+                           count=len(compared), failed=sum(c.original != "passed" for c in compared), at="original",
+                           preexisting=[c.command for c in compared if c.preexisting])
+                state.rerun_failed = [c for c in state.rerun_failed if not c.preexisting]
         if success and not state.steering_pending:
             self._complete_proven()
         if not state.steering_pending and self.rules.has("citations", state):
@@ -1478,15 +1493,17 @@ class Agent:
                                     ws=self.workspace)
         if check_only_at_finish():
             return ""
+        # A command that ran no test (design 2a) is not logged: the model is told so, beside whatever else it ran.
+        note = self.checks.note
         if check is not None and check.passed:
-            return self._tick(check)
+            return self._tick(check) + note
         # Checks this call logged with their outcome hidden: by a pipe, or by commands after them (H25c).
         hidden = [c for c in self.checks.latest() if c.passed is None and before.get(c.command) is not c]
         if call.name == "Bash" and hidden and feature("program-checks") and not self.read_only:
             said = self._settle_hidden(hidden, str(args.get("command", "")))
             if said is not None:
-                return said
-        return hidden_note(check) if check is not None and check.passed is None else ""
+                return said + note
+        return (hidden_note(check) if check is not None and check.passed is None else "") + note
 
     # ----- the program runs the plan's checks itself (docs/harness-plan-appendix.md H25) --------
 
@@ -2322,7 +2339,9 @@ class Agent:
         existed = True
         if call.name in ("Write", "Edit") and isinstance(args.get("file_path"), str):
             try:
-                existed = self.workspace.resolve(args["file_path"]).exists()
+                target = self.workspace.resolve(args["file_path"])
+                existed = target.exists()
+                self.checks.baseline.keep(target)  # its bytes before the task's first write to it
             except (ToolError, OSError, ValueError):
                 pass  # the tool itself reports a path it will not take
         try:

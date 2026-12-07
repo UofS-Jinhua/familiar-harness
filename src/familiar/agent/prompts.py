@@ -395,6 +395,10 @@ RERUN_BLOCKS_FINISH = (
     "printing instead of failing)."
 )
 
+# Design 2b (agent/checks.py ``compare_with_original``): the failing check passed when the program ran it on the code
+# before the task's changes.
+ORIGINAL_PASSES = " -- it passes on the code before this task's changes, so the change broke it"
+
 # H35: page checks whose failure says nothing about the files as they are. Said beside the check in the
 # refusals, so the author can run it again on the page as it is instead of leaving it failing.
 PAGE_GONE = (" -- this ran on files you have changed since, and the program could not open the page to run it "
