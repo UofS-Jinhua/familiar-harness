@@ -4,6 +4,10 @@ A one-GPU server holds one model at a time, and which one it is changes in LM
 Studio, not here. Pinning a role to a model name means the next task quietly
 makes the server swap models; ``auto`` follows the server instead, and picks up
 the context length it was actually loaded with.
+
+With several local servers (LM Studio and a single-model server such as Strata
+on the same GPU, only one of them running), the first in registry order that
+answers with a model loaded wins.
 """
 
 from dataclasses import replace

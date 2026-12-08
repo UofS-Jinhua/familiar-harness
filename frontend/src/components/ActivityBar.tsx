@@ -4,12 +4,20 @@ import { useDismiss } from "./Menu";
 import { useText } from "../language";
 
 export type SideView = "chat" | "chats" | "explorer" | "scm" | "processes" | "monitor";
+export type WorkspaceArea = "chat" | "projects";
 
+/** The two places Familiar works in, at the top: each shows its list of sessions in the side bar. The current
+ *  one is marked even while the side bar shows a tool view or is hidden. */
+const AREAS: { id: WorkspaceArea; view: SideView; icon: string; title: string; chinese: string }[] = [
+  { id: "chat", view: "chat", icon: "comment-discussion", title: "Chat: talk, write, chart and draw, without a project", chinese: "聊天：无需项目即可聊天、写作、制图和绘画" },
+  { id: "projects", view: "chats", icon: "folder-library", title: "Projects: code, research and write in project sessions", chinese: "项目：在项目会话中编程、研究和写作" },
+];
+
+/** The tool views under them. */
 const VIEWS: { id: SideView; icon: string; title: string; chinese: string }[] = [
   { id: "explorer", icon: "files", title: "Explorer (Ctrl+Shift+E)", chinese: "资源管理器 (Ctrl+Shift+E)" },
   { id: "scm", icon: "source-control", title: "Source Control (Ctrl+Shift+G)", chinese: "源代码管理 (Ctrl+Shift+G)" },
   { id: "processes", icon: "server-process", title: "Running processes: what the agent's commands left running", chinese: "查看助手启动的后台进程" },
-  { id: "monitor", icon: "pulse", title: "Monitor: speed, prefill, cache hits, drafts and cloud cost", chinese: "监控：速度、预填充、缓存命中、草稿和云端费用" },
 ];
 
 export interface MenuEntry {
@@ -18,9 +26,17 @@ export interface MenuEntry {
   onClick: () => void;
 }
 
-/** The strip of view icons at the far left. Clicking the open view again hides the side bar, as in VS Code. */
-export function ActivityBar({ view, sidebarOpen, badges, onView, menu, home, onHome }: {
+/**
+ * The strip of icons at the far left: Chat and Projects on top, the tool views under them. Clicking the open
+ * one again hides the side bar, as in VS Code, so the strip alone is the collapsed side bar.
+ */
+export function ActivityBar({ view, sidebarOpen, badges, onView, menu, home, onHome, area, running, onArea }: {
   view: SideView;
+  /** Where the window works now; its icon stays marked while the side bar shows another view. */
+  area: WorkspaceArea;
+  /** An area with a task running gets a green dot. */
+  running: Partial<Record<WorkspaceArea, boolean>>;
+  onArea: (area: WorkspaceArea) => void;
   /** The home page is shown in the main area. */
   home: boolean;
   onHome: () => void;
@@ -37,6 +53,20 @@ export function ActivityBar({ view, sidebarOpen, badges, onView, menu, home, onH
         aria-label={t("Home", "首页")} aria-pressed={home} onClick={onHome}>
         <Codicon name="home" />
       </button>
+      <nav className="workspace-switch" aria-label={t("Workspace", "工作区")}>
+        {AREAS.map((a) => {
+          const shown = sidebarOpen && view === a.view;
+          return (
+            <button key={a.id} className={`activity ${shown ? "active" : ""} ${area === a.id ? "selected" : ""}`}
+              title={t(a.title, a.chinese)} aria-label={t(a.title, a.chinese)} aria-pressed={area === a.id} onClick={() => onArea(a.id)}>
+              <Codicon name={a.icon} />
+              <span className="visually-hidden">{a.id === "chat" ? t("Chat", "聊天") : t("Projects", "项目")}</span>
+              {running[a.id] && <span className="activity-running" title={t("A task is running", "有任务正在运行")} />}
+            </button>
+          );
+        })}
+      </nav>
+      <div className="activity-divider" />
       {VIEWS.map((v) => (
         <button key={v.id} className={`activity ${sidebarOpen && view === v.id ? "active" : ""}`} title={t(v.title, v.chinese)}
           aria-label={t(v.title, v.chinese)} aria-pressed={sidebarOpen && view === v.id} onClick={() => onView(v.id)}>

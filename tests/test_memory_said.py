@@ -8,6 +8,8 @@ from familiar.agent import Agent, ChatSession
 from familiar.memory import read_memory, said_by_user
 from familiar.store import Store
 
+pytestmark = pytest.mark.usefixtures("facts_wait_for_keep")  # the Keep flow for facts and pointers
+
 TASK = "Inspect the project"
 # Measured: written as the user's preference after a run, though the user had never said it.
 INVENTED = "用户偏好：避免 curl POST 触发审批，用 Python urllib 代替；taskkill 要按 PID 精确杀"

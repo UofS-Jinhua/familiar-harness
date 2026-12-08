@@ -441,3 +441,51 @@ def test_lint_command_reads_only_configuration(project):
     (web / "package.json").write_text("not json", encoding="utf-8")
     (project / "pyproject.toml").write_text("not [toml", encoding="utf-8")
     assert lint_command(web) == "npx tsc --noEmit" and lint_command(project) == "ruff check ."
+
+
+def test_finish_reruns_leave_the_files_as_the_model_left_them(llm, registry, project):
+    """Measured: finish ran a stale `npm run build` again, it emptied dist/, and the single-file page a later
+    `build:single` had made was gone. The reruns are evidence, not changes: the folder is put back."""
+    (project / "build.py").write_text(
+        "import shutil, time, pathlib\nshutil.rmtree('dist', ignore_errors=True)\npathlib.Path('dist').mkdir()\n"
+        "pathlib.Path('dist/index.html').write_text('page')\n"
+        "pathlib.Path(f'dist/bundle-{time.time_ns()}.js').write_text('code')\n", encoding="utf-8")
+    (project / "single.py").write_text("import pathlib\npathlib.Path('dist/palace.html').write_text('all in one')\n",
+                                       encoding="utf-8")
+    llm.add_tool_calls([("Bash", {"command": f"{PYTHON} build.py"})])
+    llm.add_tool_calls([("Write", {"file_path": "README.md", "content": "run build.py, then single.py\n"})])
+    llm.add_tool_calls([("Bash", {"command": f"{PYTHON} single.py"})])
+    llm.add_tool_calls([("finish", {"success": True, "summary": "built"})])
+
+    events = []
+    agent = Agent(registry, project, approver=allow, on_event=events.append)
+    result = agent.run("build it")
+    assert result.success
+    rerun = next(e for e in events if e["type"] == "checks_rerun")
+    assert "build.py" in rerun["output"]  # the stale build did run again
+    dist = sorted(p.name for p in (project / "dist").iterdir())
+    bundles = [name for name in dist if name.startswith("bundle-")]
+    assert "palace.html" in dist and len(bundles) == 1, dist  # the model's bundle, not the rerun's
+    notice = next(e["text"] for e in events if e["type"] == "notice" and "put back" in e["text"])
+    assert "dist/palace.html" in notice
+
+
+def test_kept_files_remove_what_the_reruns_made_and_name_what_they_could_not_keep(tmp_path):
+    from familiar.agent.checks import KeptFiles
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "a.js").write_text("a", encoding="utf-8")
+    (tmp_path / "node_modules").mkdir()
+    with KeptFiles(tmp_path) as kept:
+        (tmp_path / "src" / "a.js").write_text("changed", encoding="utf-8")
+        (tmp_path / "out" / "deep").mkdir(parents=True)
+        (tmp_path / "out" / "deep" / "b.js").write_text("b", encoding="utf-8")
+        (tmp_path / "node_modules" / "cache.bin").write_text("x", encoding="utf-8")
+    assert (tmp_path / "src" / "a.js").read_text(encoding="utf-8") == "a"
+    assert not (tmp_path / "out").exists()  # made by the reruns, folders and all
+    assert (tmp_path / "node_modules" / "cache.bin").exists()  # not the task's files
+    assert kept.restored == ["src/a.js"] and kept.lost == []
+
+    with KeptFiles(tmp_path, limit=0) as kept:
+        (tmp_path / "src" / "a.js").unlink()
+    assert kept.lost == ["src/a.js"] and "could not be put back" in kept.note()

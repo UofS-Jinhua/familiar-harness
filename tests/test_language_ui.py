@@ -14,7 +14,7 @@ pytestmark = pytest.mark.skipif(BROWSER is None, reason="no Chrome, Edge or Chro
 # Each was English in the Chinese interface before U1; each shows on one of the pages visited below.
 WORDS = [
     "New session", "works directly in this folder", "Initialize Git", "8.2K window", "effort on", "sees images",
-    "Step 1", "Thought", "Answer · recorded checks pass", "reviewed the change and found no problems", "hands off at",
+    "Step 1", "Thought", "Answer · recorded checks pass", "reviewed the change and found no problems",
     "Holiday regions", "Manage regions", "Explain how a heat pump works",
     "How many tool calls one task may make", "Top of the chat",
     "Working on branch la/replayed · changes are committed to it",

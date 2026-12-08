@@ -517,6 +517,36 @@ SCRIPT_RUNNERS = {
 }
 SCRIPT_SUFFIXES = ("", ".js", ".mjs", ".cjs", ".ts", ".py", ".sh")
 _EVAL_FLAGS = {"-e", "--eval", "-p", "--print", "-c"}
+# CJK ideographs and punctuation, fullwidth forms. Measured on a voxel-island run with a Chinese prompt: checks
+# such as `npm run build 通过`, `node -e "..." 通过且 npm ls 正常` and `node 打印高度图统计与海湾存在性` were run as
+# written; the trailing words became arguments (vite looked for an entry `通过/index.html`), the steps failed,
+# and the task stalled twice and ended "failing".
+_CJK = re.compile(r"[　-〿㐀-䶿一-鿿豈-﫿＀-￯]")
+# Programs whose arguments are free text, so a Chinese word there is data (a pattern, a message), not a note.
+_TEXT_PROGRAMS = {"echo", "printf", "grep", "egrep", "fgrep", "rg", "findstr", "select-string", "sls", "git"}
+
+
+def _cjk_prose(words: list[Word], root: str | Path) -> str:
+    """Catch a Chinese description written where a command or its arguments go: ``构建通过``, ``npm run build 通过``.
+
+    An unquoted word with CJK characters that is no option, no path and no file here reads as a note. Quoted
+    words, programs that take free text (``grep 通过 log.txt``) and file names (``node 校验.mjs``) are left alone.
+    """
+    def note(word: Word) -> bool:
+        value = word.value
+        return (word.source == value and bool(_CJK.search(value)) and not value.startswith("-")
+                and not any(c in value for c in "/\\") and not re.search(r"\.[A-Za-z0-9]{1,5}$", value)
+                and not (Path(root) / value).exists())
+
+    if note(words[0]):
+        return f"`{words[0].value}` is not a program here: it reads as a description, not a command"
+    if command_name([words[0]]) in _TEXT_PROGRAMS:
+        return ""
+    found = next((w for w in words[1:] if note(w)), None)
+    if found is not None:
+        return (f"`{found.value}` after `{words[0].value}` is no option or file: it reads as a description; "
+                f"the command would receive it as an argument")
+    return ""
 _BEFORE_GROUP = {";", "&&", "||", "|", "&", "\n", "(", "!", "if", "then", "elif", "else", "do", "while", "until", "in"}
 
 
@@ -602,6 +632,7 @@ def not_a_command(command: str, root: str | Path) -> str:
     ``npx vite --port 5173 (background) then ViewPage checks``), unquoted prose after ``node -e`` / ``python -c``,
     and the bare-word script rule: a program that runs a file (``node``, ``python``, ``pytest``, ``bash``) given
     a bare word -- no path separator, no extension, no such file here -- followed by at least two more bare words.
+    Also an unquoted Chinese (CJK) word that is no option, path or file here (``npm run build 通过``).
     """
     syntax = _shell_syntax_error(command)
     if syntax:
@@ -611,6 +642,9 @@ def not_a_command(command: str, root: str | Path) -> str:
         words = [w.value for w in word_objs]
         if not words:
             continue
+        cjk = _cjk_prose(word_objs, root)
+        if cjk:
+            return cjk
         name = command_name([Word(words[0], words[0])])
         program = "python" if name.startswith("python") or name == "py" else name
         if program not in SCRIPT_RUNNERS:

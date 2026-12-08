@@ -10,6 +10,8 @@ from conftest import rules_except
 from familiar.memory import memory_path, read_memory, read_user_memory, user_memory_path
 from familiar.procutil import quiet
 
+pytestmark = pytest.mark.usefixtures("facts_wait_for_keep")  # the Keep flow for facts and pointers
+
 
 @pytest.fixture(autouse=True)
 def said_unchecked(monkeypatch):

@@ -38,7 +38,7 @@ from familiar.agent.context_parts import ContextParts
 from familiar.agent.conversation import Conversation
 from familiar.agent.escapes import TaskStart
 from familiar.agent.checks import (
-    MAX_RERUNS, NOT_APPLICABLE, REFRESH_SECONDS, UNVERIFIED, VERIFIED, Check, CheckLog, covers, hidden_note,
+    MAX_RERUNS, NOT_APPLICABLE, REFRESH_SECONDS, UNVERIFIED, VERIFIED, Check, CheckLog, KeptFiles, covers, hidden_note,
     rerun_report,
 )
 from familiar.agent.handoff import (
@@ -544,6 +544,7 @@ class Agent:
         # The user's own task, when the task run is not (a review's fix pass embeds the findings in its task):
         # set by ChatSession. A preference or user memory must be found in it or in ``steers`` (H32).
         self.user_task: str | None = None
+        self.memory_auto_keep = False  # facts and pointers saved without a Keep (ChatSession sets it from settings)
         self.memory_corrections = MemoryCorrections()
         self.retained: dict[str, list[str]] = {"decisions": [], "do_not_retry": []}
         # ...and the same files with what the next session needs of each: whether the task created it and
@@ -810,8 +811,8 @@ class Agent:
         if feature("memory-types"):
             if feature("memory-said"):
                 result.remember = [self._traced(item, task) for item in result.remember]
-            result.memories = [item for item in result.remember if not needs_keep(item)]
-            result.remember = [item for item in result.remember if needs_keep(item)]
+            result.memories = [item for item in result.remember if not needs_keep(item, self.memory_auto_keep)]
+            result.remember = [item for item in result.remember if needs_keep(item, self.memory_auto_keep)]
         self.judge(result)
         self._emit("finish", success=result.success, summary=result.summary, reason=result.reason,
                    steps=result.steps, sessions=result.sessions, context_tokens=result.context_tokens,
@@ -1309,10 +1310,13 @@ class Agent:
         started = time.monotonic()
         if success and not state.steering_pending and self.rules.has("stale-checks", state):
             steps = tuple(s.check for s in self._plan.steps if s.check) if self._plan is not None else ()
-            ran = self.checks.refresh(self.workspace, self.stop_event, first=steps, step=self._steps)
-            if (check_only_at_finish() and feature("plan-checks") and feature("program-checks")
-                    and not self.read_only and self._plan is not None):
-                ran += self._run_unproven_plan_checks(max(0, MAX_RERUNS - len(ran)))
+            with KeptFiles(self.workspace.root) as kept:
+                ran = self.checks.refresh(self.workspace, self.stop_event, first=steps, step=self._steps)
+                if (check_only_at_finish() and feature("plan-checks") and feature("program-checks")
+                        and not self.read_only and self._plan is not None):
+                    ran += self._run_unproven_plan_checks(max(0, MAX_RERUNS - len(ran)))
+            if kept.note():
+                self._emit("notice", text=kept.note())
             if ran:
                 state.rerun_failed = [c for c in ran if not c.passed]
                 self._emit("checks_rerun", output=rerun_report(ran), count=len(ran),

@@ -57,6 +57,9 @@ export interface GeneralSettingsProps {
   onCost: (cost: number) => void;
   memoryToCloud: boolean;
   onMemoryToCloud: (on: boolean) => void;
+  /** Facts and pointers saved at a task's end without a Keep (default on); scripts still wait for one. */
+  memoryAutoKeep: boolean;
+  onMemoryAutoKeep: (on: boolean) => void;
   chatHistorySearch: boolean;
   onChatHistorySearch: (on: boolean) => void;
   chapterSessions: boolean;
@@ -283,6 +286,10 @@ export function GeneralSettings(props: GeneralSettingsProps) {
         <Row label={t("Cloud models also use my memory", "云端模型也使用我的记忆")}
           detail={t("When off, user memory is not sent to cloud models. Project memory is unaffected.", "关掉后，用户级记忆不发给云端模型；项目记忆不受影响。") }>
           <Switch on={props.memoryToCloud} onChange={props.onMemoryToCloud} label={t("Cloud models also use my memory", "云端模型也使用我的记忆")} />
+        </Row>
+        <Row label={t("Save project facts without asking", "项目事实不用确认就保存")}
+          detail={t("Facts and pointers a task proposes are saved like preferences; each can be undone or edited under the task. Checks and verifiers, which run scripts, still wait for Keep.", "任务提出的项目事实和位置像偏好一样直接保存，每条都能在任务下面撤销或编辑。会运行脚本的检查和验证仍然等你点 Keep。") }>
+          <Switch on={props.memoryAutoKeep} onChange={props.onMemoryAutoKeep} label={t("Save project facts without asking", "项目事实不用确认就保存")} />
         </Row>
         <Row label={t("Mode", "模式")} detail={mode && t(mode[3], "设置新任务使用的助手模式。") }>
           <Segmented label={t("Mode", "模式")} value={props.agentMode} onChange={props.onAgentMode}

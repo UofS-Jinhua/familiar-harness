@@ -138,7 +138,8 @@ class ScriptedLLM:
 
             def do_GET(self) -> None:
                 if self.path == "/v1/models":
-                    self._json(200, {"data": [{"id": m["id"]} for m in script.models]})
+                    # "v1": extra fields some servers add to the OpenAI list (context length, status...)
+                    self._json(200, {"data": [{"id": m["id"], **m.get("v1", {})} for m in script.models]})
                 elif self.path == "/api/v0/models" and script.lmstudio:
                     self._json(200, {"data": script.models})
                 else:

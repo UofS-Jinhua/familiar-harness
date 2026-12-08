@@ -306,7 +306,12 @@ def _find_replaced(root: str | Path | None, text: str, scope: str) -> dict | Non
     return None
 
 
-def needs_keep(item: MemoryItem) -> bool:
+def needs_keep(item: MemoryItem, auto_facts: bool = False) -> bool:
+    """Whether *item* waits for the user's Keep. With *auto_facts* (the ``memory_auto_keep`` setting), facts and
+    pointers are saved like preferences, each with Undo and Edit under the task; a check or a verifier, which
+    puts a script the program will run into the project, always waits."""
+    if auto_facts:
+        return item["type"] in (CHECK, VERIFIER)
     return item["type"] in ("fact", "pointer", CHECK, VERIFIER) or (
         "original" in item and item["original"]["type"] in ("fact", "pointer"))
 

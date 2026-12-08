@@ -4,7 +4,7 @@ import {
   type AttachmentInfo, type AutoKept, type ChatRecord, type WorkLocation, type FileSource, type ImageServiceView, type ModelsPayload, type RemoteInfo,
   type ProjectsView as ProjectsPayload, type RecentFolders, type RemotesView, type RepoState, type Socket, type TaskRecord,
 } from "./api";
-import { ActivityBar, type MenuEntry, type SideView, ViewPane } from "./components/ActivityBar";
+import { ActivityBar, type MenuEntry, type SideView, ViewPane, type WorkspaceArea } from "./components/ActivityBar";
 import { ApprovalDialog, type ApprovalRequest } from "./components/ApprovalDialog";
 import { AttachmentViewer } from "./components/Attachments";
 import { ChatHeader, type NewChatOptions } from "./components/ChatHeader";
@@ -25,7 +25,7 @@ import { ModelDot, MODEL_GROUPS, modelDetails, modelGroup } from "./components/M
 import { ModelMenu, effortLabel } from "./components/ModelMenu";
 import { ModelsDialog, type SettingsTab } from "./components/ModelsDialog";
 import { DEVICES_HEIGHT, DevicesSection, type RemoteChat } from "./components/DevicesSection";
-import { MonitorView } from "./components/MonitorView";
+import { MonitorCapsule } from "./components/MonitorView";
 import { ProcessesView } from "./components/ProcessesView";
 import { RemoteChatView } from "./components/RemoteChatView";
 import { basename, ProjectMenu } from "./components/ProjectMenu";
@@ -40,7 +40,6 @@ import { TitleBar } from "./components/TitleBar";
 import { OpenFileContext } from "./components/ToolCard";
 import { RevealContext } from "./components/Reveal";
 import { Transcript, type TaskView } from "./components/Transcript";
-import { WorkspaceSwitch, type WorkspaceArea } from "./components/WorkspaceSwitch";
 import { treePath, withTab, type EditorTab, type OpenOptions, type TabKind } from "./editorTabs";
 import { dirnameOf, fileIcon } from "./fileIcons";
 import { fuzzyPath } from "./fuzzy";
@@ -126,8 +125,17 @@ export function App() {
   const [tabs, setTabs] = useState<EditorTab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
   const [editorOpen, setEditorOpen] = useState(false);
+  /** The monitor's panel under its capsule in the title bar. */
+  const [monitorOpen, setMonitorOpen] = useState(false);
   // A pane's width while its sash is dragged; the settings keep it once let go.
   const [dragWidth, setDragWidth] = useState<{ sidebar?: number; editor?: number }>({});
+  // The window's width: the panes' limits depend on it, so a resized window must lay them out again.
+  const [windowWidth, setWindowWidth] = useState(window.innerWidth);
+  useEffect(() => {
+    const resized = () => setWindowWidth(window.innerWidth);
+    window.addEventListener("resize", resized);
+    return () => window.removeEventListener("resize", resized);
+  }, []);
   const [quick, setQuick] = useState<{ kind: QuickKind; initial: string } | null>(null);
   const [toastHidden, setToastHidden] = useState(false);
   // With a chat selected that has its own branch, Files shows that branch's files unless the user says otherwise.
@@ -557,13 +565,13 @@ export function App() {
   /** US dollars one task may spend on cloud models (H10a); 0: no limit. A window from before it has none stored. */
   const maxCost: number = settings.max_cost ?? 1;
   // The side bar's view (older windows only had "Chats | Files"), whether it is shown, and the panes' widths.
-  const sideView: SideView = ["explorer", "scm", "processes", "monitor"].includes(settings.sidebar_view) ? settings.sidebar_view
+  const sideView: SideView = ["explorer", "scm", "processes"].includes(settings.sidebar_view) ? settings.sidebar_view
     : settings.sidebar_tab === "files" && !settings.sidebar_view ? "explorer" : inChat ? "chat" : "chats";
   const sidebarOpen: boolean = !settings.sidebar_hidden;
   // Off: no Devices pane, and nothing asks Tailscale about the other devices (the pane is what asks).
   const seeDevices: boolean = settings.devices_visible !== false;
   const sidebarWidth: number = dragWidth.sidebar ?? (Number(settings.sidebar_width) || 260);
-  const editorWidth: number = dragWidth.editor ?? (Number(settings.editor_width) || Math.round(window.innerWidth * 0.4));
+  const editorWidth: number = dragWidth.editor ?? (Number(settings.editor_width) || Math.round(windowWidth * 0.4));
   const sideBySide: boolean = settings.diff_side_by_side ?? true;
   const themeChoice: ThemeChoice = settings.theme === "dark" || settings.theme === "light" ? settings.theme : "system";
   const language: UiLanguage = settings.language === "zh-Hans" ? "zh-Hans" : "en";
@@ -868,7 +876,7 @@ export function App() {
     { id: "view.explorer", label: text("View: Show Explorer", "视图：打开资源管理器"), keys: "Ctrl+Shift+E", run: () => showView("explorer") },
     { id: "view.scm", label: text("View: Show Source Control", "视图：打开源代码管理"), keys: "Ctrl+Shift+G", run: () => showView("scm") },
     { id: "view.processes", label: text("View: Show Running Processes", "视图：打开运行进程"), run: () => showView("processes") },
-    { id: "view.monitor", label: text("View: Show Monitor", "视图：打开监控"), run: () => showView("monitor") },
+    { id: "view.monitor", label: text("View: Show Monitor", "视图：打开监控"), run: () => setMonitorOpen(true) },
     { id: "view.sidebar", label: text("View: Toggle Primary Side Bar Visibility", "视图：切换主侧栏"), keys: "Ctrl+B", run: toggleSidebar },
     { id: "view.editor", label: text("View: Toggle Editor Area", "视图：切换编辑器"), run: () => setEditorOpen(!editorOpen) },
     ...(tabs.length ? [{ id: "view.closeAll", label: text("View: Close All Editors", "视图：关闭所有编辑器"), run: () => closeTabs(() => false) }] : []),
@@ -1063,9 +1071,22 @@ export function App() {
   const halted = stage === "halted" || stage === "saved";
   // Without a folder there is nothing else to show: the home page has the ways to start.
   const showHome = !remoteChat && (homeOpen || (!workDir && recent !== null));
-  // 420: the conversation's minimum width (.main in styles.css); dragging the sash cannot squeeze it below that.
-  const editorMax = Math.max(300, window.innerWidth - 48 - (sidebarOpen ? sidebarWidth : 0) - 420);
+  // The conversation's minimum width (.main in styles.css: 420, 320 in a window under 1100): dragging the sash
+  // cannot squeeze it below that, and a window made narrower takes the room from the editor first.
+  const mainMin = windowWidth <= 1100 ? 320 : 420;
+  const editorMax = Math.max(260, windowWidth - 48 - (sidebarOpen ? sidebarWidth : 0) - mainMin);
   const shownEditorWidth = Math.min(editorWidth, editorMax);
+  /** Chat or Projects in the activity bar: a click on the one whose list is already shown hides the side bar. */
+  const clickArea = (area: WorkspaceArea) => {
+    const listShown = sidebarOpen && sideView === (area === "chat" ? "chat" : "chats") && (area === "chat") === inChat;
+    if (listShown && !showHome && !remoteChat) remember({ sidebar_hidden: true });
+    else switchWorkspace(area);
+  };
+  const areaRunning = {
+    chat: projectList?.chat?.chats.some((c) => c.id === running || !!c.running),
+    projects: [...(projectList?.projects ?? []), ...(projectList?.scratch ? [projectList.scratch] : [])]
+      .some((p) => p.chats.some((c) => c.id === running || !!c.running)),
+  };
 
   const sideContent = sideView === "chat" ? (
     <ChatView entry={projectList?.chat ?? null} inChat={inChat} selected={selected} runningChat={running}
@@ -1099,9 +1120,6 @@ export function App() {
   ) : sideView === "processes" ? (
     <ProcessesView workDir={workDir} onChanged={setProcessCount}
       onOpenChat={(folder, chatId) => openSession(folder, chatId, true)} />
-  ) : sideView === "monitor" ? (
-    <MonitorView workDir={workDir} refreshKey={refreshTick}
-      events={tasks.length ? tasks[tasks.length - 1].events : null} running={!!live?.running && live.chatId === selected} />
   ) : sideView === "scm" ? (
     <ScmView workDir={workDir} repo={repo} chatTitle={selectedChat?.title || selectedChat?.last_task || ""}
       pending={pending} busy={running === selected && selected !== null} refreshKey={refreshTick}
@@ -1151,28 +1169,27 @@ export function App() {
         onCommandCenter={() => openQuick("palette")}
         sidebarOpen={sidebarOpen} onToggleSidebar={toggleSidebar}
         editorOpen={editorOpen} onToggleEditor={() => setEditorOpen(!editorOpen)}
-        home={showHome} onHome={goHome} dark={dark} onToggleTheme={toggleTheme} />
+        home={showHome} onHome={goHome} dark={dark} onToggleTheme={toggleTheme}
+        monitor={<MonitorCapsule workDir={workDir} refreshKey={refreshTick} open={monitorOpen} onOpen={setMonitorOpen}
+          events={tasks.length ? tasks[tasks.length - 1].events : null} running={!!live?.running && live.chatId === selected} />} />
       <SubStreamsContext.Provider value={subStreams}>
       <OpenSubSessionContext.Provider value={selected
         ? (id, headline) => openSubSession(workDir, selected, id, headline)
         : null}>
       <div className="workbench">
         <ActivityBar view={sideView} sidebarOpen={sidebarOpen} onView={clickView}
-          badges={{ scm: scmCount, processes: processCount }} menu={gearMenu} home={showHome} onHome={goHome} />
+          badges={{ scm: scmCount, processes: processCount }} menu={gearMenu} home={showHome} onHome={goHome}
+          area={inChat ? "chat" : "projects"} running={areaRunning} onArea={clickArea} />
         {sidebarOpen && (
           <>
             <aside className="sidebar" style={{ width: sidebarWidth }}>
-              <WorkspaceSwitch area={inChat ? "chat" : "projects"} onChange={switchWorkspace} running={{
-                chat: projectList?.chat?.chats.some((c) => c.id === running || !!c.running),
-                projects: [...(projectList?.projects ?? []), ...(projectList?.scratch ? [projectList.scratch] : [])]
-                  .some((p) => p.chats.some((c) => c.id === running || !!c.running)),
-              }} />
               {sideContent}
             </aside>
             <Sash side="left" width={sidebarWidth} min={170} max={640}
               onWidth={(w) => setDragWidth((d) => ({ ...d, sidebar: w }))}
               onDone={(w) => { remember({ sidebar_width: w }); setDragWidth((d) => ({ ...d, sidebar: undefined })); }}
-              onReset={() => remember({ sidebar_width: null })} />
+              onReset={() => remember({ sidebar_width: null })}
+              onCollapse={() => { remember({ sidebar_hidden: true }); setDragWidth((d) => ({ ...d, sidebar: undefined })); }} />
           </>
         )}
         <main className="main">
@@ -1324,6 +1341,7 @@ export function App() {
           steps: maxSteps, onSteps: (value) => remember({ max_steps: value }),
           cost: maxCost, onCost: (value) => remember({ max_cost: value }),
           memoryToCloud: settings.memory_to_cloud !== false, onMemoryToCloud: (value) => remember({ memory_to_cloud: value }),
+          memoryAutoKeep: settings.memory_auto_keep !== false, onMemoryAutoKeep: (on) => remember({ memory_auto_keep: on ? null : false }),
           chatHistorySearch: settings.chat_history_search === true, onChatHistorySearch: (value) => remember({ chat_history_search: value }),
           chapterSessions: settings.chapter_sessions, onChapterSessions: (value) => remember({ chapter_sessions: value }),
           chapterReview: settings.chapter_review, onChapterReview: (value) => remember({ chapter_review: value }),

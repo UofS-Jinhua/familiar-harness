@@ -15,7 +15,8 @@ from familiar.agent import ChatSession
 from familiar.memory import add_memory, memory_path, read_memory, read_user_memory, remember, user_memory_path
 from familiar.store import Store
 
-pytestmark = pytest.mark.skipif(BROWSER is None, reason="no Chrome, Edge or Chromium")
+pytestmark = [pytest.mark.skipif(BROWSER is None, reason="no Chrome, Edge or Chromium"),
+              pytest.mark.usefixtures("facts_wait_for_keep")]  # the Keep flow for facts and pointers
 USER = ".memory-file:nth-of-type(1)"
 PROJECT = ".memory-file:nth-of-type(2)"
 PREF = PROJECT + ' .memory-row[data-type="preference"]'

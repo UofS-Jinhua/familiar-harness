@@ -44,8 +44,9 @@ class _Unreachable(Exception):
 def loaded_models(provider: Provider, timeout: float = 4.0, ttl: float = _LOADED_TTL) -> list[DiscoveredModel]:
     """The models *provider* currently holds in memory, cached for *ttl* seconds.
 
-    Only servers that report load state (LM Studio) can answer; others return
-    nothing, which callers read as "unknown", not as "nothing is loaded".
+    LM Studio reports load state; a local server that lists a single model counts
+    as holding it. Others return nothing, which callers read as "unknown", not as
+    "nothing is loaded".
     """
     cached = _loaded_cache.get(provider.name)
     if cached is not None and time.monotonic() - cached[0] < ttl:
@@ -176,4 +177,37 @@ def _discover(provider: Provider, timeout: float) -> list[DiscoveredModel]:
     data = _get_json(provider.base_url.rstrip("/") + "/models", headers, timeout)
     if data is None:
         raise ConnectionError(f"could not list models at {provider.base_url}")
-    return [DiscoveredModel(id=str(m["id"]).removeprefix("models/")) for m in data.get("data", [])]
+    entries = [m for m in data.get("data", []) if isinstance(m, dict) and "id" in m]
+    # A local server that lists exactly one model (llama-server, Strata and the like) serves that one,
+    # so it is loaded whenever the server answers; with several listed (llama-swap, Ollama) or a cloud
+    # service, load state stays unknown unless an entry says so itself.
+    only_one = len(entries) == 1 and provider.is_local()
+    return [_openai_entry(m, only_one) for m in entries]
+
+
+def _positive_int(value: object) -> int | None:
+    return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
+
+
+def _openai_entry(m: dict, only_one: bool) -> DiscoveredModel:
+    """One entry of an OpenAI-style ``/models`` list, with what some servers add to the bare id.
+
+    Read, when present: the context the model was loaded with (``context_length``, vLLM's
+    ``max_model_len``, ``meta.n_ctx``; never ``n_ctx_train``, which is what it was trained on),
+    image input (``architecture.input_modalities``) and load state (``status.value``, as llama-swap
+    and llama-server's router report it).
+    """
+    meta = m.get("meta") if isinstance(m.get("meta"), dict) else {}
+    context = (_positive_int(m.get("context_length")) or _positive_int(m.get("max_model_len"))
+               or _positive_int(meta.get("n_ctx")))
+    arch = m.get("architecture")
+    modalities = arch.get("input_modalities") if isinstance(arch, dict) else None
+    vision = ("image" in modalities) if isinstance(modalities, list) else None
+    status = m.get("status")
+    state = status.get("value") if isinstance(status, dict) else status if isinstance(status, str) else None
+    loaded = True if state == "loaded" else False if state in ("unloaded", "not-loaded") else (True if only_one else None)
+    return DiscoveredModel(
+        id=str(m["id"]).removeprefix("models/"), type="vlm" if vision else "llm", loaded=loaded,
+        context_length=context, max_context_length=_positive_int(m.get("max_context_length")) or context,
+        vision=vision,
+    )

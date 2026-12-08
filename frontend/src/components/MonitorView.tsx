@@ -1,9 +1,10 @@
 import { useLanguage, useText } from "../language";
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type AgentEvent, type ModelMonitor, type MonitorView as MonitorData, type UsageBucket, type UsagePeriod } from "../api";
 import { CONTEXT_PARTS, kilo, partColor, partsOf, type Parts } from "../contextParts";
-import { ViewPane, ViewSection } from "./ActivityBar";
+import { ViewSection } from "./ActivityBar";
 import { Codicon } from "./Codicon";
+import { useDismiss } from "./Menu";
 import { basename } from "./ProjectMenu";
 
 const REFRESH_MS = 10_000;
@@ -130,7 +131,7 @@ function ContextWindow({ usage }: { usage: AgentEvent }) {
   const handoff = usage.handoff_at || 0;
   const parts = partsOf(usage);
   const reply = parts ? usage.completion_tokens ?? 0 : 0;
-  const tone = handoff && used >= handoff ? "hot" : handoff && used >= handoff * 0.85 ? "warm" : "";
+  const tone = contextTone(usage);
   const share = limit ? used / limit : 0;
   const present = CONTEXT_PARTS.map((p, i) => ({ ...p, color: partColor(i), n: parts?.[p.id] ?? 0 })).filter((p) => p.n > 0);
   const whole = Math.max(used, 1);
@@ -438,18 +439,95 @@ function StatsTab({ data, period, onPeriod, everything, onEverything, workDir }:
   );
 }
 
+/** How close the window is to its handoff: "hot" past it, "warm" at 85%, else "". */
+function contextTone(usage: AgentEvent): string {
+  const used = usage.context_tokens || 0;
+  const handoff = usage.handoff_at || 0;
+  return handoff && used >= handoff ? "hot" : handoff && used >= handoff * 0.85 ? "warm" : "";
+}
+
+/** A small ring filled to *share* (0–1), for the capsule's context slot. */
+function Ring({ share, tone }: { share: number; tone: string }) {
+  const r = 5.5;
+  const around = 2 * Math.PI * r;
+  return (
+    <svg className={`mon-ring ${tone}`} width="14" height="14" viewBox="0 0 14 14" aria-hidden="true">
+      <circle cx="7" cy="7" r={r} className="mon-ring-track" />
+      <circle cx="7" cy="7" r={r} className="mon-ring-fill" strokeDasharray={`${Math.min(1, share) * around} ${around}`} transform="rotate(-90 7 7)" />
+    </svg>
+  );
+}
+
 /**
- * The side bar's Monitor, in two tabs. Live: the running (or last) task of this window: speed, first token,
- * cache, cost, what fills its context window, and the context of each step. Usage: tokens and cost over a
- * range (today, 7 or 30 days, all), for this project or every one: totals, a trend, and the models ranked.
- * Refreshed when shown, every 10 seconds, and when a task ends.
+ * The monitor's capsule at the right of the title bar: the open session's running (or last) task at a glance —
+ * output speed, first token, how full the context window is, and its cost (cloud) or tokens (local). Hovering
+ * says it in words; clicking opens the panel under it (Live and Usage). Nothing is polled while it is closed.
  */
-export function MonitorView({ workDir, events, running, refreshKey }: {
+export function MonitorCapsule({ workDir, events, running, refreshKey, open, onOpen }: {
   workDir: string;
   /** The events of the open session's running or last task. */
   events: AgentEvent[] | null;
   running: boolean;
   refreshKey: number;
+  open: boolean;
+  onOpen: (open: boolean) => void;
+}) {
+  const t = useText();
+  const box = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => onOpen(false), [onOpen]);
+  useDismiss(box, open, close);
+  const usage = useMemo(() => (events ?? []).filter((e) => e.type === "usage"), [events]);
+  const last = usage[usage.length - 1];
+  const numbers = useMemo(() => taskNumbers(usage), [usage]);
+  const share = last?.context_limit ? (last.context_tokens || 0) / last.context_limit : null;
+  const cost = numbers && !numbers.local ? numbers.cost : null;
+  const tokens = last ? last.total_tokens || usage.reduce((n, e) => n + (e.prompt_tokens ?? 0) + (e.completion_tokens ?? 0), 0) : 0;
+  const summary = !last ? t("Monitor: speed, first token, context and cost of the open session's tasks, and usage over time", "监控：当前会话任务的速度、首字延迟、上下文和费用，以及一段时间的用量")
+    : [
+      `${running ? t("Running task", "运行中的任务") : t("Last task", "上一个任务")} · ${last.model}`,
+      `${t("Output speed", "输出速度")}: ${rate(last.tokens_per_second)}${numbers?.tokens_per_second != null ? t(` (average ${rate(numbers.tokens_per_second)})`, `（平均 ${rate(numbers.tokens_per_second)}）`) : ""}`,
+      last.ttft != null ? `${t("First token", "首字延迟")}: ${last.ttft.toFixed(1)}s` : "",
+      share != null ? `${t("Context", "上下文")}: ${kilo(last.context_tokens || 0)} / ${kilo(last.context_limit!)} (${Math.round(share * 100)}%)` : "",
+      numbers?.cache_hit != null ? `${t("Cache hit", "缓存命中")}: ${percent(numbers.cache_hit)}${numbers.cache_estimated ? "≈" : ""}` : "",
+      cost != null ? `${t("Cost", "费用")}: ${money(cost)}` : `Tokens: ${kilo(tokens)}`,
+      t(`${usage.length} steps · click for details`, `${usage.length} 步 · 点击查看详情`),
+    ].filter(Boolean).join("\n");
+  return (
+    <div className="mon-capsule-box" ref={box}>
+      <button className={`mon-capsule ${open ? "open" : ""}`} title={open ? undefined : summary} aria-expanded={open}
+        aria-label={t("Monitor", "监控")} onClick={() => onOpen(!open)}>
+        {running ? <span className="mon-dot on" /> : <Codicon name="pulse" />}
+        {last ? (
+          <>
+            <span className="mon-slot speed"><strong>{last.tokens_per_second ? Math.round(last.tokens_per_second) : "–"}</strong><small>tok/s</small></span>
+            {last.ttft != null && <span className="mon-slot ttft"><Codicon name="watch" /><strong>{last.ttft.toFixed(1)}</strong><small>s</small></span>}
+            {share != null && <span className="mon-slot context"><Ring share={share} tone={contextTone(last)} /><strong>{share < 0.01 && last.context_tokens ? "<1" : Math.round(share * 100)}</strong><small>%</small></span>}
+            <span className="mon-slot cost">{cost != null ? <strong>{money(cost)}</strong> : <><strong>{kilo(tokens)}</strong><small>tok</small></>}</span>
+          </>
+        ) : <span className="mon-slot label">{t("Monitor", "监控")}</span>}
+      </button>
+      {open && (
+        <div className="mon-popover" role="dialog" aria-label={t("Monitor", "监控")}>
+          <MonitorPanel workDir={workDir} events={events} running={running} refreshKey={refreshKey} onClose={close} />
+        </div>
+      )}
+    </div>
+  );
+}
+
+/**
+ * The monitor's panel, in two tabs. Live: the running (or last) task of this window: speed, first token,
+ * cache, cost, what fills its context window, and the context of each step. Usage: tokens and cost over a
+ * range (today, 7 or 30 days, all), for this project or every one: totals, a trend, and the models ranked.
+ * Refreshed when shown, every 10 seconds, and when a task ends.
+ */
+export function MonitorPanel({ workDir, events, running, refreshKey, onClose }: {
+  workDir: string;
+  /** The events of the open session's running or last task. */
+  events: AgentEvent[] | null;
+  running: boolean;
+  refreshKey: number;
+  onClose: () => void;
 }) {
   const t = useText();
   const [tab, setTab] = useState<"live" | "usage">("live");
@@ -466,14 +544,17 @@ export function MonitorView({ workDir, events, running, refreshKey }: {
   }, [workDir, refreshKey, period, everything]);
   const usage = useMemo(() => (events ?? []).filter((e) => e.type === "usage"), [events]);
   return (
-    <ViewPane title={t("Monitor", "监控")}>
-      <div className="mon-tabs" role="tablist">
-        <button role="tab" aria-selected={tab === "live"} className={tab === "live" ? "on" : ""} onClick={() => setTab("live")}>
-          <Codicon name="pulse" /> {t("Live", "实时监控")}
-        </button>
-        <button role="tab" aria-selected={tab === "usage"} className={tab === "usage" ? "on" : ""} onClick={() => setTab("usage")}>
-          <Codicon name="graph" /> {t("Usage", "用量统计")}
-        </button>
+    <div className="mon-panel">
+      <div className="mon-panel-head">
+        <div className="mon-tabs" role="tablist">
+          <button role="tab" aria-selected={tab === "live"} className={tab === "live" ? "on" : ""} onClick={() => setTab("live")}>
+            <Codicon name="pulse" /> {t("Live", "实时监控")}
+          </button>
+          <button role="tab" aria-selected={tab === "usage"} className={tab === "usage" ? "on" : ""} onClick={() => setTab("usage")}>
+            <Codicon name="graph" /> {t("Usage", "用量统计")}
+          </button>
+        </div>
+        <button className="action" title={t("Close", "关闭")} aria-label={t("Close", "关闭")} onClick={onClose}><Codicon name="close" /></button>
       </div>
       {error && <div className="view-empty error"><Codicon name="error" /> {error}</div>}
       <div className="mon-body">
@@ -485,6 +566,6 @@ export function MonitorView({ workDir, events, running, refreshKey }: {
           {data.models.map((m) => <ModelCard key={m.model} m={m} />)}
         </ViewSection>
       )}
-    </ViewPane>
+    </div>
   );
 }

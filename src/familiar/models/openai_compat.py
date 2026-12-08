@@ -44,12 +44,15 @@ def _new_call_id() -> str:
     return "call_" + uuid.uuid4().hex[:24]
 
 
-def _parse_json_call(text: str, tool_names: set[str]) -> ToolCall | None:
+def _parse_json_call(text: str, tool_names: set[str] | None) -> ToolCall | None:
+    """A JSON call object; any name when *tool_names* is ``None``."""
     try:
         obj = json.loads(text)
     except ValueError:
         return None
-    if not isinstance(obj, dict) or obj.get("name") not in tool_names:
+    if not isinstance(obj, dict) or not isinstance(obj.get("name"), str) or not obj["name"]:
+        return None
+    if tool_names is not None and obj["name"] not in tool_names:
         return None
     args = obj.get("arguments", obj.get("parameters", {}))
     if isinstance(args, str):
@@ -57,9 +60,17 @@ def _parse_json_call(text: str, tool_names: set[str]) -> ToolCall | None:
     return ToolCall(_new_call_id(), obj["name"], json.dumps(args, ensure_ascii=False))
 
 
-def _parse_xml_call(text: str, tool_names: set[str]) -> ToolCall | None:
+def _call_key(call: ToolCall) -> tuple[str, str]:
+    """A call's name and arguments, spelled alike whatever the spacing and key order."""
+    try:
+        return call.name, json.dumps(json.loads(call.arguments), sort_keys=True, ensure_ascii=False)
+    except ValueError:
+        return call.name, call.arguments
+
+
+def _parse_xml_call(text: str, tool_names: set[str] | None) -> ToolCall | None:
     match = _XML_FUNCTION.search(text)
-    if not match or match.group(1) not in tool_names:
+    if not match or (tool_names is not None and match.group(1) not in tool_names):
         return None
     args = {name: value for name, value in _XML_PARAMETER.findall(match.group(2))}
     return ToolCall(_new_call_id(), match.group(1), json.dumps(args, ensure_ascii=False))
@@ -70,14 +81,17 @@ def extract_text_tool_calls(content: str, tool_names: set[str]) -> tuple[list[To
 
     Understands Hermes/Qwen ``<tool_call>{json}</tool_call>`` blocks, the
     Qwen3-Coder ``<function=...><parameter=...>`` XML form, and a reply that is
-    nothing but one JSON call object. Only names in *tool_names* are accepted.
+    nothing but one JSON call object. Inside a ``<tool_call>`` block any name is taken, so a call to a tool
+    this agent does not have gets the loop's "unknown tool" answer: measured, a read-only reviewer wrote
+    ``<tool_call><function=Bash>...`` six times, each dropped without a word, and its last such reply ended
+    the review as its "summary". A bare JSON object counts only with a name in *tool_names*.
 
     Returns:
         The recovered calls and the content with those blocks removed.
     """
     calls: list[ToolCall] = []
     for block in _TOOL_CALL_BLOCK.findall(content):
-        call = _parse_json_call(block, tool_names) or _parse_xml_call(block, tool_names)
+        call = _parse_json_call(block, None) or _parse_xml_call(block, None)
         if call is not None:
             calls.append(call)
     if calls:
@@ -329,9 +343,20 @@ class OpenAICompatClient:
                 raise ModelError(f"{type(e).__name__}: {e}", retryable=True) from e
         if result.finish_reason in SERVER_ABORTS:
             raise ModelError(f"the server broke off the reply (finish_reason={result.finish_reason})", retryable=True)
-        if not result.tool_calls and tools and result.content:
+        if tools and result.content:
             names = {t["function"]["name"] for t in tools}
-            result.tool_calls, result.content = extract_text_tool_calls(result.content, names)
+            if not result.tool_calls:
+                result.tool_calls, result.content = extract_text_tool_calls(result.content, names)
+            elif "<tool_call>" in result.content:
+                # Some calls came through the API and more were written as text beside them (measured on a
+                # local Qwen server); the text ones were dropped without a word. A copy of an API call is not
+                # run twice.
+                written, content = extract_text_tool_calls(result.content, names)
+                made = {_call_key(c) for c in result.tool_calls}
+                extra = [c for c in written if _call_key(c) not in made]
+                if extra:
+                    result.tool_calls = [*result.tool_calls, *extra]
+                    result.content = content
         return result
 
     def _consume(

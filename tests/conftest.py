@@ -102,3 +102,14 @@ def make_layout_pdf(pages: list[list[tuple]], images: dict[int, tuple] | None = 
     out += b"".join(f"{o:010d} 00000 n \n".encode() for o in offsets)
     out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     return out
+
+
+@pytest.fixture
+def facts_wait_for_keep(isolated_home):
+    """Facts and pointers as proposals that wait for Keep (``memory_auto_keep`` off), for the tests of that flow."""
+    from contextlib import closing
+
+    from familiar.store import Store
+
+    with closing(Store()) as store:
+        store.save_settings({"memory_auto_keep": False})

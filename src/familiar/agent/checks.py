@@ -31,16 +31,19 @@ Which commands count is a heuristic over the command's words; it never runs anyt
 """
 
 import json
+import os
 import re
 import shlex
 import shutil
 import socket
+import tempfile
 import threading
 import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Self
 
 from familiar.agent.baseline import Baseline, Unavailable
 from familiar.config import env
@@ -114,6 +117,117 @@ REASON_LINE = re.compile(r"^E\s+(.+)$|^\s*((?:[\w.]+\.)?\w*(?:Error|Exception|Ex
                          r"|^(INTERNALERROR>.*\b\w*(?:Error|Exception)\b.*)$", re.MULTILINE)
 FAILED_LABEL = re.compile(r"^(?:ERROR|FAIL): (\S+) \(unittest\.loader\._FailedTest", re.MULTILINE)
 TESTS_RAN = re.compile(r"^Ran (\d+) tests?\b|\b(\d+) (?:passed|failed)\b", re.MULTILINE)
+# Folders whose files the program's reruns may change freely: installed packages, caches, version control.
+UNKEPT_DIRS = frozenset({".git", ".hg", ".svn", "node_modules", ".venv", "venv", "__pycache__", ".pytest_cache",
+                         ".mypy_cache", ".ruff_cache", ".tox", ".la-worktrees", ".cache"})
+KEEP_BYTES = 64 * 1024 * 1024  # copied before the reruns, newest files first; larger trees are kept in part
+
+
+class KeptFiles:
+    """The task's files as the model left them, put back after the program ran checks again.
+
+    A rerun is evidence, not a change: measured on a voxel-palace run, finish ran a stale ``npm run build``
+    again, Vite emptied ``dist/``, and the deliverable ``dist/云阙宫.html`` that a later ``npm run build:single``
+    had made was gone -- from the folder and from the diff the reviewer read. So the files outside
+    ``UNKEPT_DIRS`` are copied first (newest first, up to ``KEEP_BYTES``); afterwards a file the reruns
+    deleted or changed is copied back and a file they created is removed. ``restored`` names the files put
+    back, ``lost`` those changed that were not copied (beyond the limit).
+
+        with KeptFiles(root) as kept:
+            ...run checks...
+    """
+
+    def __init__(self, root: str | Path, limit: int = KEEP_BYTES) -> None:
+        self.root = Path(root)
+        self.limit = limit
+        self.restored: list[str] = []
+        self.lost: list[str] = []
+        self._before: dict[str, tuple[int, int]] = {}
+        self._dirs: set[str] = set()
+        self._copy: Path | None = None
+
+    def _files(self) -> dict[str, tuple[int, int]]:
+        found: dict[str, tuple[int, int]] = {}
+        self._seen_dirs: set[str] = set()
+        for folder, dirs, files in os.walk(self.root):
+            dirs[:] = [d for d in dirs if d not in UNKEPT_DIRS]
+            self._seen_dirs.add(Path(folder).relative_to(self.root).as_posix())
+            for name in files:
+                path = Path(folder) / name
+                try:
+                    info = path.lstat()
+                except OSError:
+                    continue
+                if not path.is_symlink():
+                    found[path.relative_to(self.root).as_posix()] = (info.st_size, info.st_mtime_ns)
+        return found
+
+    def __enter__(self) -> Self:
+        try:
+            self._before = self._files()
+            self._dirs = self._seen_dirs
+            self._copy = Path(tempfile.mkdtemp(prefix="familiar-kept-"))
+        except OSError:
+            self._before, self._copy = {}, None
+            return self
+        left = self.limit
+        for rel, (size, _) in sorted(self._before.items(), key=lambda item: -item[1][1]):
+            if size > left:
+                continue
+            target = self._copy / rel
+            try:
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(self.root / rel, target)
+                left -= size
+            except OSError:
+                continue
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        if self._copy is None:
+            return
+        try:
+            after = self._files()
+            for rel, stamp in self._before.items():
+                if after.get(rel) == stamp:
+                    continue
+                saved = self._copy / rel
+                if not saved.is_file():
+                    self.lost.append(rel)
+                    continue
+                try:
+                    (self.root / rel).parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(saved, self.root / rel)
+                    self.restored.append(rel)
+                except OSError:
+                    self.lost.append(rel)
+            for rel in sorted(set(after) - set(self._before), reverse=True):
+                path = self.root / rel
+                try:
+                    path.unlink()
+                except OSError:
+                    continue
+                # Folders the reruns made and left empty go as well.
+                parent = path.parent
+                while parent != self.root and parent.relative_to(self.root).as_posix() not in self._dirs:
+                    try:
+                        parent.rmdir()
+                    except OSError:
+                        break
+                    parent = parent.parent
+        finally:
+            shutil.rmtree(self._copy, ignore_errors=True)
+
+    def note(self) -> str:
+        """One line on what was put back, or ``""``."""
+        if not self.restored and not self.lost:
+            return ""
+        shown = ", ".join(self.restored[:4]) + (f" and {len(self.restored) - 4} more" if len(self.restored) > 4 else "")
+        text = f"put back {len(self.restored)} file(s) the program's reruns of the checks changed or deleted"
+        text += f": {shown}" if self.restored else ""
+        if self.lost:
+            text += f"; {len(self.lost)} changed file(s) could not be put back: {', '.join(self.lost[:4])}"
+        return text
 
 
 @dataclass

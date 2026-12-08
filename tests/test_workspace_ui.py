@@ -158,7 +158,9 @@ def test_workspace_roundtrip_history_and_restart(history, project, tmp_path):
     with ui_server(tmp_path) as url:
         with browser_page(url) as page:
             page.wait("document.querySelector('.view-title h2')?.innerText === 'PROJECTS'")
-            assert page.js("document.querySelectorAll('.activity[title^=\"Chat\"]').length") == 0
+            # Chat and Projects are the activity bar's top icons, not a segment at the top of the side bar.
+            assert page.js("document.querySelectorAll('.activity-bar .workspace-switch .activity').length") == 2
+            assert page.js("!document.querySelector('.sidebar .workspace-switch')")
             page.wait("document.querySelectorAll('.chat-row[role=treeitem]').length === 5")
             page.click(".more-chats")
             page.wait("document.querySelectorAll('.chat-row[role=treeitem]').length === 7")
@@ -238,6 +240,57 @@ def test_switch_with_no_project_and_legacy_chat_setting(registry, tmp_path):
             assert "Open Folder" in page.js("document.querySelector('.main').innerText")
             page.workspace("Chat")
             page.wait("document.querySelector('.main').innerText.includes('What shall we talk about?')")
+
+
+def test_area_icons_hide_the_side_bar_and_the_monitor_opens_from_the_title_bar(history, project, tmp_path):
+    chat = history.new_chat(project, "Measured session")
+    task = history.add_task(chat, "Measured question", "test", project)
+    history.record_event(task, {"type": "usage", "step": 1, "model": "local-model", "local": True, "prompt_tokens": 2000,
+                                "completion_tokens": 100, "total_tokens": 2100, "tokens_per_second": 42.0, "ttft": 0.8,
+                                "context_tokens": 2100, "context_limit": 8000, "handoff_at": 6000})
+    history.record_event(task, {"type": "finish", "success": True, "summary": "Measured answer", "steps": 1,
+                                "total_tokens": 2100, "elapsed": 0.5, "cost": 0})
+    history.finish_task(task, success=True, result="Measured answer", reason="done")
+    with ui_server(tmp_path) as url, browser_page(url) as page:
+        page.wait("document.querySelector('.view-title h2')?.innerText === 'PROJECTS'")
+        # The monitor left the side bar: no activity icon for it.
+        assert page.js("!document.querySelector('.activity[title^=\"Monitor\"]')")
+
+        # The window opens on the home page: a click on the area leaves it and keeps the side bar.
+        page.wait("!!document.querySelector('.home-hero')")
+        page.click('.workspace-switch button[title^="Projects:"]')
+        page.wait("!document.querySelector('.home-hero')")
+        assert page.js("!!document.querySelector('.sidebar')")
+        # A click on the area whose list is shown hides the side bar, and the server keeps that.
+        page.click('.workspace-switch button[title^="Projects:"]')
+        page.wait("!document.querySelector('.sidebar')")
+        assert page.js("document.querySelector('.workspace-switch .selected')?.innerText") == "Projects"
+        deadline = time.monotonic() + 5
+        while not server_settings(url).get("sidebar_hidden"):
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        page.click('.workspace-switch button[title^="Projects:"]')
+        page.wait("document.querySelector('.view-title h2')?.innerText === 'PROJECTS'")
+        # From a tool view it brings the list back rather than hiding.
+        page.click('.activity[title^="Explorer"]')
+        page.wait("!!document.querySelector('.explorer-split, .view-empty')")
+        page.click('.workspace-switch button[title^="Projects:"]')
+        page.wait("document.querySelector('.view-title h2')?.innerText === 'PROJECTS'")
+
+        # The open session's last task in the capsule; its panel opens under it and Escape closes it.
+        page.js("[...document.querySelectorAll('.chat-row[role=treeitem]')].find(r => r.innerText.includes('Measured session')).click()")
+        page.wait("document.querySelector('.mon-capsule .mon-slot.speed')?.textContent === '42tok/s'")
+        assert page.js("document.querySelector('.mon-capsule .mon-slot.context').textContent") == "26%"
+        assert "0.8s" in page.js("document.querySelector('.mon-capsule').title")
+        page.click(".mon-capsule")
+        page.wait("document.querySelectorAll('.mon-popover [role=tab]').length === 2")
+        page.wait("document.querySelector('.mon-popover').innerText.includes('2.1K')")
+        box = page.js("(() => { const r = document.querySelector('.mon-popover').getBoundingClientRect(); return [r.left, r.right, r.bottom]; })()")
+        assert box[0] >= 0 and box[1] <= 1280 and box[2] <= 800, box
+        page.js("document.querySelectorAll('.mon-popover [role=tab]')[1].click()")
+        page.wait("document.querySelector('.mon-popover [aria-checked=true]')?.innerText === '7 days'")
+        page.cdp.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": "Escape", "code": "Escape", "windowsVirtualKeyCode": 27})
+        page.wait("!document.querySelector('.mon-popover')")
 
 
 def server_settings(url):

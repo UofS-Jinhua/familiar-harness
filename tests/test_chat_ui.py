@@ -92,7 +92,7 @@ def test_chat_folds_steps_examples_fill_the_box_and_projects_stay_open(registry,
         page.wait(f"{STEPS} === 0")
         assert page.js("!document.querySelector('.main .finish-title')")
         assert page.js("document.querySelector('.main .assistant-row .copy-button').title") == "Copy reply (Markdown)"
-        assert page.js("!document.querySelector('.main .thinking') && !document.querySelector('.main .gauge')")
+        assert page.js("!document.querySelector('.main .thinking') && !document.querySelector('.main .task-meta')")
         assert page.js("document.querySelector('.main .task:last-of-type .document-card')?.innerText.includes('Asia is the largest')")
         assert page.js(f"document.querySelector('{TOGGLE}').getAttribute('aria-expanded')") == "false"
         assert page.js(f"/^3 steps · /.test(document.querySelector('{TOGGLE}').innerText.trim())")

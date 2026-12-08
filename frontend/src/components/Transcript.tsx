@@ -4,7 +4,7 @@ import { useLanguage, useText, type UiLanguage } from "../language";
 import { Markdown } from "../Markdown";
 import { buildTimeline, latestPlan, taskAttachments, type AutoMode, type Item, type MemoryProposalItem, type StepItem } from "../timeline";
 import { AttachmentList } from "./Attachments";
-import { ContextGauge, lastUsage } from "./ContextGauge";
+import { lastUsage, TaskMeta } from "./TaskMeta";
 import { Codicon } from "./Codicon";
 import { CopyButton } from "./CopyButton";
 import { Icon } from "./Icon";
@@ -906,7 +906,7 @@ export function Transcript({ tasks, empty, backdrop, onOpenAttachment, onRetry, 
 
   return (
     <>
-      {usage && !compact && <ContextGauge usage={usage} live={current.live} />}
+      {usage && !compact && <TaskMeta usage={usage} live={current.live} />}
       {plan && plan.steps.length > 0 && <PinnedPlan plan={plan} />}
       <div className={tasks.length === 0 && backdrop && empty ? "transcript-frame with-backdrop" : "transcript-frame"}>
         {tasks.length === 0 && empty && backdrop}

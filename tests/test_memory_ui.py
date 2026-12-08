@@ -13,7 +13,8 @@ from familiar.config import chat_dir
 from familiar.memory import add_memory, change_memory, memory_path, read_memory, read_user_memory, remember
 from familiar.store import Store
 
-pytestmark = pytest.mark.skipif(BROWSER is None, reason="no Chrome, Edge or Chromium")
+pytestmark = [pytest.mark.skipif(BROWSER is None, reason="no Chrome, Edge or Chromium"),
+              pytest.mark.usefixtures("facts_wait_for_keep")]  # the Keep flow for facts and pointers
 
 
 @pytest.fixture(autouse=True)

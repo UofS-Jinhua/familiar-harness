@@ -19,7 +19,7 @@ from familiar.agent import escapes
 from familiar.agent.budget import DEFAULT_MAX_COST, Budget
 from familiar.agent.taint import Taint, WebSources
 from familiar.agent.delegation import make_delegate, make_reader
-from familiar.agent.checks import UNVERIFIED, VERIFIED, covers, page_check
+from familiar.agent.checks import UNVERIFIED, VERIFIED, KeptFiles, covers, page_check
 from familiar.agent.handoff import events_digest, interrupted_call, interrupted_operation, render_task_state
 from familiar.agent.loop import Agent, AgentResult, EventSink, Resume, StepReviewResult
 from familiar.agent.other_sessions import other_sessions
@@ -842,7 +842,10 @@ class ChatSession:
         """Run the author's checks again for the reviewer, who cannot run them itself (it has no shell)."""
         if not self.agent.checks.latest():
             return ""
-        runs, count, failed = self.agent.checks.rerun(self.agent.workspace, self.agent.stop_event, checks=checks)
+        with KeptFiles(self.agent.workspace.root) as kept:
+            runs, count, failed = self.agent.checks.rerun(self.agent.workspace, self.agent.stop_event, checks=checks)
+        if kept.note():
+            self._record({"type": "notice", "text": kept.note()})
         if count:
             self._record({"type": "checks_rerun", "output": runs, "count": count, "failed": failed})
         return runs
@@ -1015,6 +1018,8 @@ class ChatSession:
                            if feature("search-history") and (mode != "chat" or self.chat_history_search) else None,
                            **options)
         self.agent.user_task = task  # what the user wrote, for the memories saved without a Keep (H32)
+        # Facts and pointers saved like preferences, unless the user turned it off (Settings, New tasks).
+        self.agent.memory_auto_keep = self.store.settings().get("memory_auto_keep") is not False
         self.store.save_settings({f"effort:{self.chat_id}": self.agent.effort})
         self.task_id = self.store.add_task(self.chat_id, task, self.agent.resolved.model.name, self.work_dir,
                                            attachments=[a.to_dict() for a in attachments], mode=mode,

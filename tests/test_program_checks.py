@@ -371,11 +371,26 @@ def test_a_check_that_is_a_description_is_not_kept(llm, registry, project):
     ("pytest -k 'island and bay' tests", False),
     ("bash scripts/check.sh one two", False),
     ("node app port=80 host=x", False),
+    # Measured on a voxel-island run with a Chinese prompt: these were run as written and failed.
+    ("npm run build 通过", True),
+    ("node -e \"require('three/package.json')\" 通过且 npm ls 正常", True),
+    ("node 打印高度图统计与海湾存在性", True),
+    ("构建通过", True),
+    ("npm run check 退出码 0", True),
+    ("npm run build（无报错）", True),
+    ("grep -q 通过 out.txt", False),  # a pattern is data
+    ("echo 完成", False),
+    ("node 校验.mjs", False),  # a file name
+    ("pytest tests/测试_岛.py", False),
+    ("node -e \"console.log('通过')\"", False),  # quoted
+    ("python -m pytest -k \"海湾\"", False),
+    ("cat 说明", False),  # a file here
 ])
 def test_which_checks_are_descriptions(tmp_path, command, prose):
     from familiar.tools.shell_syntax import not_a_command
 
     (tmp_path / "build.js").write_text("", encoding="utf-8")
+    (tmp_path / "说明").write_text("", encoding="utf-8")
     assert bool(not_a_command(command, tmp_path)) == prose
 
 

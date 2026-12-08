@@ -72,3 +72,68 @@ def test_an_unreachable_server_is_reported_clearly(server):
     forget_loaded()
     with pytest.raises(RegistryError, match="could not list models"):
         registry.resolve()
+
+
+def two_servers(lmstudio, plain) -> Registry:
+    """LM Studio first, then a server with only the OpenAI model list (llama-server, Strata)."""
+    providers = {"lmstudio": Provider(name="lmstudio", base_url=lmstudio.base_url, discovery="lmstudio"),
+                 "plain": Provider(name="plain", base_url=plain.base_url)}
+    models = {"moe": ModelSpec(name="moe", provider="plain", model_id="moe-35b", context_length=131072)}
+    return Registry(providers=providers, models=models, roles={"main": RoleSpec(model="auto", thinking=True)})
+
+
+def test_auto_takes_whichever_local_server_is_up(server):
+    with ScriptedLLM(models=[{"id": "moe-35b"}]) as plain:
+        registry = two_servers(server, plain)
+        assert registry.resolve().model.name == "big-27b"  # both up: registry order, LM Studio first
+
+        forget_loaded()
+        server.models = [{**BIG, "state": "not-loaded"}]
+        resolved = registry.resolve().model  # LM Studio up with nothing loaded
+        assert resolved.name == "moe" and resolved.context_length == 131072
+
+        server.__exit__()
+        forget_loaded()
+        assert registry.resolve().model.name == "moe"  # LM Studio off
+
+
+def test_a_server_listing_several_models_says_nothing_about_load_state(server):
+    with ScriptedLLM(models=[{"id": "a"}, {"id": "b"}]) as plain:
+        server.__exit__()
+        forget_loaded()
+        with pytest.raises(RegistryError, match="plain has no model loaded"):
+            two_servers(server, plain).resolve()
+
+
+def test_auto_takes_context_and_vision_from_the_openai_list(server):
+    entry = {"id": "moe-35b", "v1": {"context_length": 65536, "status": {"value": "loaded"},
+                                    "architecture": {"input_modalities": ["text", "image"]}}}
+    with ScriptedLLM(models=[entry]) as plain:
+        server.__exit__()
+        forget_loaded()
+        resolved = two_servers(server, plain).resolve().model
+        # The registry says 131072 and no vision; the server knows what it was started with.
+        assert resolved.name == "moe" and resolved.context_length == 65536 and resolved.vision
+
+
+def test_a_list_that_reports_load_state_is_believed(server):
+    models = [{"id": "other", "v1": {"status": {"value": "unloaded"}}},
+              {"id": "moe-35b", "v1": {"status": {"value": "loaded"}, "max_model_len": 32768}}]
+    with ScriptedLLM(models=models) as plain:
+        server.__exit__()
+        forget_loaded()
+        resolved = two_servers(server, plain).resolve().model
+        assert resolved.name == "moe" and resolved.context_length == 32768
+
+
+def test_what_the_openai_list_entries_say():
+    from familiar.models.discovery import discover
+    models = [{"id": "a", "v1": {"meta": {"n_ctx": 8192, "n_ctx_train": 262144}}},
+              {"id": "b", "v1": {"meta": {"n_ctx_train": 262144}, "architecture": {"input_modalities": ["text"]}}},
+              {"id": "c", "v1": {"status": "not-loaded", "context_length": True}}]
+    forget_loaded()
+    with ScriptedLLM(models=models) as plain:
+        found = {m.id: m for m in discover(Provider(name="plain", base_url=plain.base_url))}
+    assert (found["a"].context_length, found["a"].loaded, found["a"].vision) == (8192, None, None)
+    assert (found["b"].context_length, found["b"].vision, found["b"].type) == (None, False, "llm")  # training length is not the loaded one
+    assert (found["c"].context_length, found["c"].loaded) == (None, False)

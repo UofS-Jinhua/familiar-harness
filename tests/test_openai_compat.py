@@ -95,6 +95,25 @@ def test_text_tool_call_formats(text, name, args):
     assert [(c.name, c.parsed_arguments()) for c in calls] == [(name, args)]
 
 
+def test_a_tool_call_block_to_a_tool_not_offered_is_still_a_call():
+    """A reviewer without a shell wrote `<tool_call><function=Bash>`: dropped, it ended the review as text."""
+    text = '<tool_call>\n<function=Bash>\n<parameter=command>\nls -la\n</parameter>\n</function>\n</tool_call>'
+    calls, content = extract_text_tool_calls(text, {"Read", "Grep"})
+    assert [(c.name, c.parsed_arguments()) for c in calls] == [("Bash", {"command": "ls -la"})]
+    assert content == ""
+
+
+def test_text_calls_beside_api_calls_are_kept_once(llm, registry):
+    written = ('<tool_call>\n<function=Bash>\n<parameter=command>\nls\n</parameter>\n</function>\n</tool_call>\n'
+               '<tool_call>{"name": "Read", "arguments": {"file_path": "a.py"}}</tool_call>')
+    llm.add_tool_calls([("Read", {"file_path": "a.py"})], content=written)
+    tools = [{"type": "function", "function": {"name": n, "parameters": {}}} for n in ("Read", "Grep")]
+    response = make_client(registry.resolve()).chat([{"role": "user", "content": "x"}], tools=tools)
+    assert [(c.name, c.parsed_arguments()) for c in response.tool_calls] == [
+        ("Read", {"file_path": "a.py"}), ("Bash", {"command": "ls"})]
+    assert response.content == ""
+
+
 def test_text_that_merely_mentions_json_is_left_alone():
     calls, content = extract_text_tool_calls('Use {"name": "other"} config.', {"Read"})
     assert calls == [] and content == 'Use {"name": "other"} config.'

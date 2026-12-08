@@ -63,7 +63,7 @@ function WindowControls({ maximized }: { maximized: boolean }) {
 /** The top strip: the folder menu on the left, the command center in the middle, layout toggles on the right.
  *  In the Windows desktop window it is also the window's title bar: drag it, and its buttons minimize or close. */
 export function TitleBar({ project, folderName, onCommandCenter, sidebarOpen, onToggleSidebar, editorOpen, onToggleEditor,
-  home, onHome, dark, onToggleTheme }: {
+  home, onHome, dark, onToggleTheme, monitor }: {
   /** The folder button and its recent projects (see ProjectMenu.tsx). */
   project: ReactNode;
   folderName: string;
@@ -77,6 +77,8 @@ export function TitleBar({ project, folderName, onCommandCenter, sidebarOpen, on
   /** The page is dark now; the button switches to the other theme. */
   dark: boolean;
   onToggleTheme: () => void;
+  /** The monitor's capsule (MonitorView.tsx), first on the right. */
+  monitor?: ReactNode;
 }) {
   const t = useText();
   const themeAction = dark ? t("Switch to the light theme", "切换到浅色主题") : t("Switch to the dark theme", "切换到深色主题");
@@ -96,6 +98,7 @@ export function TitleBar({ project, folderName, onCommandCenter, sidebarOpen, on
         <span>{REMOTE_NAME ? `[${REMOTE_NAME}] ` : ""}{folderName || "Familiar"}</span>
       </button>
       <div className="titlebar-right">
+        {monitor}
         <button className="action" onClick={onToggleTheme} title={themeAction} aria-label={themeAction}>
           <Codicon name="color-mode" />
         </button>

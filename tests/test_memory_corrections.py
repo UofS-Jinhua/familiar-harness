@@ -9,6 +9,8 @@ from familiar.agent.rules import default_rules
 from familiar.memory import read_memory
 from familiar.store import Store
 
+pytestmark = pytest.mark.usefixtures("facts_wait_for_keep")  # the Keep flow for facts and pointers
+
 FINISH = ("finish", {"success": True, "summary": "Completed"})
 PREFERENCE = {"type": "preference", "text": "Use logging instead of print for debugging", "scope": "project"}
 FACT = {"type": "fact", "text": "The project contains notes.txt", "scope": "project"}

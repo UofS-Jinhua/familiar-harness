@@ -27,6 +27,7 @@ from familiar.worktree.git import git, head
 @pytest.fixture
 def store(tmp_path):
     s = Store(tmp_path / "memory.db")
+    s.save_settings({"memory_auto_keep": False})  # these tests cover facts and pointers waiting for Keep
     yield s
     s.close()
 
@@ -663,3 +664,35 @@ def test_instructions_are_cut_by_tokens_and_say_where_the_rest_is(project):
     assert f"AGENTS.md goes on from line {first_missing} (of 400)" in text
     assert "## From CLAUDE.md" in text and "migrations" in text
     assert text.rstrip().endswith("Read the rest when the task touches what it may cover.]")
+
+
+def test_facts_and_pointers_are_saved_without_a_keep_by_default(llm, registry, project, tmp_path):
+    """The user asked for it: no Keep click for every fact. Each saved one still has Undo under the task."""
+    fresh = Store(tmp_path / "auto.db")  # memory_auto_keep never set: on
+    try:
+        memories = [item("pytest -x first", "preference"), item("the API lives in app/api.py"),
+                    item("make test runs the suite", "pointer")]
+        llm.add_tool_calls([("finish", {"success": True, "summary": "done", "remember": memories})])
+        chat = ChatSession(registry, project, store=fresh, isolate=False)
+        result = chat.run("small change")
+        events = fresh.events(chat.task_id)
+        assert result.remember == [] and "remember" not in next(e for e in events if e["type"] == "finish")
+        saved = next(e for e in events if e["type"] == "remembered")["items"]
+        assert [entry["type"] for entry in saved] == ["preference", "fact", "pointer"]
+        assert {entry["text"] for entry in read_memory(project)} == {entry["text"] for entry in memories}
+
+        auth = {"Authorization": "Bearer t0ken"}
+        with TestClient(create_app("t0ken", store=fresh, static_dir=None)) as client:
+            body = {"chat_id": chat.chat_id, "task_id": chat.task_id, "memory_index": 1, "item": memories[1]}
+            assert client.request("DELETE", "/api/memory", headers=auth, json=body).json() == {"changed": True}
+        assert "the API lives in app/api.py" not in {entry["text"] for entry in read_memory(project)}
+    finally:
+        fresh.close()
+
+
+def test_scripts_still_wait_for_a_keep_when_facts_do_not():
+    from familiar.memory import CHECK, VERIFIER, needs_keep
+
+    assert not needs_keep(item("x"), True) and not needs_keep(item("x", "pointer"), True)
+    assert needs_keep({**item("x"), "type": CHECK}, True) and needs_keep({**item("x"), "type": VERIFIER}, True)
+    assert needs_keep(item("x")) and not needs_keep(item("x", "preference"))

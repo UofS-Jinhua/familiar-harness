@@ -217,18 +217,19 @@ select:focus, textarea:focus, input:focus { outline: 1px solid var(--focus); out
   position: absolute; right: 10px; top: 11px; width: 7px; height: 7px; border-radius: 50%;
   background: var(--ok); animation: pulse 1.2s infinite;
 }
+/* Chat and Projects: the current one keeps the accent colour while the side bar shows another view or is hidden. */
+.workspace-switch { display: flex; flex-direction: column; }
+.workspace-switch .activity.selected { color: var(--accent-text); }
+.workspace-switch .activity-running { right: 9px; top: 9px; }
+.activity-divider { flex: none; width: 24px; height: 1px; margin: 4px 0; background: var(--border); }
+.visually-hidden { position: absolute; width: 1px; height: 1px; margin: -1px; padding: 0; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 .gear { position: relative; }
 .menu.gear-menu { left: calc(100% + 4px); bottom: 6px; top: auto; width: 260px; } /* .menu (below) sets top */
 
 .sidebar { flex: none; min-width: 0; display: flex; flex-direction: column; background: var(--panel); border-right: 1px solid var(--border); overflow: hidden; }
-.workspace-switch { display: flex; flex: none; gap: 3px; margin: 10px 8px 4px; padding: 3px; border: 1px solid var(--border); border-radius: 7px; background: var(--bg); }
-.workspace-switch button { flex: 1; min-width: 0; justify-content: center; gap: 6px; padding: 6px 3px; border: none; border-radius: 4px; background: transparent; color: var(--dim); }
-.workspace-switch button.selected { background: var(--accent-soft); color: var(--accent-text); box-shadow: inset 0 0 0 1px var(--focus); }
-.workspace-switch button:hover:not(:disabled) { background: var(--toolbar-hover); color: var(--text); }
-.workspace-switch button.selected:hover { background: var(--accent-soft); color: var(--accent-text); }
-.workspace-running { flex: none; width: 6px; height: 6px; border-radius: 50%; background: var(--ok); }
 .sash { flex: none; position: relative; z-index: 5; width: 4px; margin: 0 -2px; cursor: ew-resize; transition: background-color .1s .2s; }
 .sash:hover, .sash:active { background: var(--accent); }
+.sash.collapsing { background: var(--warn); }
 
 /* 420px: narrower, the message box's hint wraps onto three lines and the session header breaks (App's editorMax) */
 .main { flex: 1; min-width: 420px; display: flex; flex-direction: column; background: var(--bg); }
@@ -663,7 +664,7 @@ button.base-pick:hover:not(:disabled), button.base-pick.open { background: var(-
 .plan-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .plan-check { display: block; margin-top: 1px; font-family: var(--mono); font-size: 11.5px; font-weight: normal; color: var(--dim); background: none; padding: 0; white-space: pre-wrap; word-break: break-all; }
 .plan-by { flex: none; font-size: 11px; color: var(--dim); white-space: nowrap; cursor: help; }
-/* the task's plan as it is now, pinned under the context gauge (Transcript) */
+/* the task's plan as it is now, pinned under the task line (Transcript) */
 .pinned-plan { flex: none; background: var(--bg); border-bottom: 1px solid var(--border); font-size: 12px; }
 .pinned-plan-head { width: 100%; display: flex; align-items: center; gap: 8px; border: none; border-radius: 0; background: transparent; padding: 3px 16px; text-align: left; color: var(--text); }
 .pinned-plan-head:hover { background: var(--list-hover); }
@@ -744,7 +745,7 @@ button.base-pick:hover:not(:disabled), button.base-pick.open { background: var(-
   border: none !important; background: transparent; outline: none !important;
 }
 .composer-actions { display: flex; align-items: center; gap: 8px; min-height: 32px; }
-.composer-actions button { justify-content: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 9px; }
+.composer-actions button { flex: none; justify-content: center; gap: 6px; height: 30px; padding: 0 12px; border-radius: 9px; white-space: nowrap; }
 /* Attach: a round ghost button with the paperclip; send: an accent pill, the arrow after the word. */
 .composer-actions .composer-attach { width: 30px; padding: 0; border-radius: 50%; border-color: var(--border); background: transparent; color: var(--dim); }
 .composer-actions .composer-attach:hover:not(:disabled) { background: var(--toolbar-hover); border-color: var(--input-border); color: var(--text); }
@@ -918,15 +919,12 @@ button.task-steps-toggle.live { color: var(--text); }
 .mentions button.active { background: var(--quick-active); color: var(--quick-active-fg); }
 .mention-name { font-family: var(--mono); font-size: 12.5px; }
 
-/* context gauge: what the window and the speed are doing right now */
-.gauge { flex: none; display: flex; flex-direction: column; gap: 2px; padding: 0 16px 3px; background: var(--bg); border-bottom: 1px solid var(--border); }
-.gauge-bar { position: relative; height: 2px; margin: 0 -16px; background: transparent; overflow: visible; }
-.gauge-fill { height: 100%; background: var(--accent); transition: width .3s ease; }
-.gauge-fill.warm { background: var(--warn); }
-.gauge-fill.hot { background: var(--error); }
-.gauge-mark { position: absolute; top: -2px; width: 2px; height: 6px; background: var(--dim); opacity: .8; }
-.gauge-text { display: flex; flex-wrap: wrap; padding: 5px 0 2px; font-size: 11.5px; }
-.gauge.live .gauge-fill { box-shadow: 0 0 6px var(--accent); }
+/* The session's model, step and chapters under its header (TaskMeta.tsx); the numbers are in the monitor capsule. */
+.task-meta { flex: none; display: flex; align-items: center; min-width: 0; padding: 3px 16px 4px; background: var(--bg);
+  border-bottom: 1px solid var(--border); font-size: 11.5px; white-space: nowrap; overflow: hidden; }
+.task-meta > span + span::before { content: "·"; margin: 0 6px; opacity: .7; }
+.task-meta-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.task-meta.live > span:first-child { color: var(--text); }
 .transcript-frame { position: relative; flex: 1; min-height: 0; display: flex; flex-direction: column; }
 .transcript { position: relative; outline: none; }
 
@@ -1042,6 +1040,8 @@ button.task-steps-toggle.live { color: var(--text); }
 /* a narrow window: the panes give way before the page scrolls sideways */
 .workbench { overflow: hidden; }
 @media (max-width: 1100px) {
+  /* the folder name and the right-hand buttons keep their room; the command center takes what is left */
+  .titlebar { grid-template-columns: auto minmax(120px, 1fr) auto; }
   .sidebar { flex-shrink: 1; min-width: 170px; }
   .main { min-width: 320px; }
   .editor-part { min-width: 200px; }
@@ -1130,6 +1130,37 @@ button.task-steps-toggle.live { color: var(--text); }
 }
 :root[data-theme="dark"] { --series-1: #3987e5; --series-2: #d95926; --series-3: #199e70; --series-4: #c98500;
   --series-5: #d55181; --series-6: #0ca30c; --series-7: #9085e9; --series-8: #e66767; --series-reply: rgba(255, 255, 255, .22); }
+/* The capsule in the title bar: slots that drop off from the right as the window narrows, and its panel. */
+.mon-capsule-box { position: relative; flex: none; display: flex; margin-right: 6px; }
+.mon-capsule {
+  height: 24px; min-width: 0; gap: 9px; padding: 0 10px; border: 1px solid var(--border); border-radius: 12px;
+  background: var(--bg); color: var(--dim); font-size: 11.5px; white-space: nowrap; overflow: hidden; font-variant-numeric: tabular-nums;
+}
+.mon-capsule:hover:not(:disabled), .mon-capsule.open { background: var(--list-hover); color: var(--text); border-color: var(--focus); }
+.mon-capsule > .codicon { font-size: 14px; }
+.mon-capsule .mon-dot.on { width: 6px; height: 6px; }
+.mon-slot { display: inline-flex; align-items: center; gap: 3px; }
+.mon-slot + .mon-slot { padding-left: 9px; border-left: 1px solid var(--border); }
+.mon-slot strong { color: var(--text); font-weight: 600; }
+.mon-slot small { font-size: 10.5px; }
+.mon-slot .codicon { font-size: 12px; }
+.mon-ring { flex: none; }
+.mon-ring circle { fill: none; stroke-width: 2.2; }
+.mon-ring-track { stroke: var(--border); }
+.mon-ring-fill { stroke: var(--accent); stroke-linecap: round; }
+.mon-ring.warm .mon-ring-fill { stroke: var(--warn); }
+.mon-ring.hot .mon-ring-fill { stroke: var(--error); }
+@media (max-width: 1100px) { .mon-slot.ttft, .mon-slot.cost { display: none; } }
+@media (max-width: 800px) { .mon-slot.context { display: none; } }
+@media (max-width: 600px) { .mon-slot { display: none; } .mon-capsule { padding: 0 6px; } }
+.mon-popover {
+  position: absolute; top: calc(100% + 6px); right: 0; z-index: 40; width: min(460px, calc(100vw - 16px));
+  max-height: calc(100vh - 80px); overflow-y: auto; border: 1px solid var(--widget-border); border-radius: 10px;
+  background: var(--panel); color: var(--text); box-shadow: 0 8px 28px var(--shadow); font-size: 13px; cursor: default;
+}
+.titlebar.window-frame .mon-popover { -webkit-app-region: no-drag; app-region: no-drag; }
+.mon-panel-head { position: sticky; top: 0; z-index: 1; display: flex; align-items: center; gap: 4px; padding: 8px 6px 8px 0; background: var(--panel); }
+.mon-panel-head .mon-tabs { flex: 1; margin: 0 0 0 10px; }
 .mon-tabs { display: flex; gap: 2px; margin: 2px 10px 10px; padding: 3px; border-radius: 9px; background: var(--panel-2); }
 .mon-tabs button { flex: 1; display: flex; align-items: center; justify-content: center; gap: 6px; padding: 5px 6px; border: 0; border-radius: 7px;
   background: transparent; color: var(--dim); font-size: 12px; cursor: pointer; transition: background .15s, color .15s; }
@@ -1232,11 +1263,6 @@ button.mon-scope { display: inline-flex; align-items: center; gap: 4px; max-widt
 .mon-share { height: 4px; margin: 6px 0 5px; border-radius: 2px; background: var(--panel-2); }
 .mon-share span { display: block; height: 100%; border-radius: 2px; background: var(--series-1); }
 .mon-rank-sub { line-height: 1.5; }
-.gauge.parted .gauge-bar { height: 4px; }
-.gauge-parts { display: flex; gap: 1px; height: 100%; transition: width .3s ease; }
-.gauge-parts > span { flex-basis: 0; min-width: 1px; }
-.gauge-parts > .gauge-reply { background: var(--series-reply); }
-.gauge.parted .gauge-mark { top: -2px; height: 8px; }
 
 /* Settings → Desktop pet (PetSettings.tsx) */
 .pet-folder { margin-right: 6px; }

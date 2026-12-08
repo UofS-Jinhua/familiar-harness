@@ -140,7 +140,7 @@ def test_show_reports_what_each_task_cost(isolated_home, project, llm):
     assert main(["show", chat]) == 0
 
 
-def test_an_unattended_run_does_not_wait_for_an_answer(isolated_home, tmp_path):
+def test_an_unattended_run_does_not_wait_for_an_answer(isolated_home, tmp_path, facts_wait_for_keep):
     """Measured: `fam run ... < nul` sat on "Allow remembering ...?" for an hour; on Windows NUL passes isatty()."""
     work = tmp_path / "work"
     work.mkdir()
