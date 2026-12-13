@@ -164,12 +164,28 @@ function Previews({ urls }: { urls: string[] }) {
   );
 }
 
+function toolSource(tool: ToolItem, t: (english: string, chinese: string) => string): string {
+  if (tool.source) return tool.source === "direct" ? t("direct", "直连") : tool.source;
+  if (!tool.done || tool.isError) return "";
+  const first = tool.output.split("\n", 1)[0] ?? "";
+  if (tool.name === "WebFetch") {
+    const via = first.match(/\(read by ([A-Za-z]+) Fetch:/);
+    return via ? via[1] : t("direct", "直连");
+  }
+  if (tool.name === "WebSearch") {
+    const fb = first.match(/so (.+?) Search (?:was|were) asked as well\)$/);
+    if (fb) return fb[1].replace(/\s+Search\s+and\s+/g, " + ").replace(/\s+and\s+/g, " + ");
+  }
+  return "";
+}
+
 function CallCard({ tool }: { tool: ToolItem }) {
   const [open, setOpen] = useState(false);
   const openFile = useContext(OpenFileContext);
   const filePath = ["Read", "Write", "Edit"].includes(tool.name) && typeof tool.args.file_path === "string" ? tool.args.file_path : "";
   const t = useText();
   const result = verdict(tool, t);
+  const source = toolSource(tool, t);
   const openLabel = tool.name === "Read" ? t("Open the file", "打开文件") : t("Open the change", "打开更改");
   const body = tool.done ? tool.output : tool.streamed;
   const expanded = open || (!tool.done && tool.streamed.length > 0);
@@ -180,6 +196,7 @@ function CallCard({ tool }: { tool: ToolItem }) {
           <span className={`chev ${expanded ? "open" : ""}`}><Icon name="chevron" size={12} /></span>
           <span className="tool-name">{tool.name}</span>
           <span className="tool-args">{describeCall(tool.name, tool.args)}</span>
+          {source && <span className="tool-source">{source}</span>}
           {result && <span className={`tool-verdict ${result.tone}`} title={result.title}>{result.text}</span>}
           {tool.elapsed !== undefined && tool.elapsed >= 1 && <span className="dim small">{tool.elapsed.toFixed(1)}s</span>}
         </button>

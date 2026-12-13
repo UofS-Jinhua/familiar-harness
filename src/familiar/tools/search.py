@@ -83,9 +83,7 @@ def make_search_tools(ws: Workspace) -> list[Tool]:
         files = [start] if start.is_file() else list_files(start, ws)
         hits: list[str] = []
         total = 0
-        for file in files:
-            if not ws.can_read(file):
-                continue
+        for file in files:  # list_files kept only readable ones, and _search_root checked a single file
             rel = ws.display(file)
             if glob and not _matches_glob(rel, glob):
                 continue
@@ -109,8 +107,8 @@ def make_search_tools(ws: Workspace) -> list[Tool]:
 
     def glob_files(pattern: str, path: str = ".") -> str:
         start = _search_root(ws, path)
-        matched = [ws.display(f) for f in list_files(start, ws)
-                   if ws.can_read(f) and _matches_glob(f.relative_to(start).as_posix(), pattern)]
+        matched = [ws.display(f) for f in list_files(start, ws)  # readable ones only
+                   if _matches_glob(f.relative_to(start).as_posix(), pattern)]
         if not matched:
             return f"No files match {pattern!r} in {ws.display(start)}."
         more = f"\n[{len(matched) - MAX_GLOB_RESULTS} more files not shown]" if len(matched) > MAX_GLOB_RESULTS else ""

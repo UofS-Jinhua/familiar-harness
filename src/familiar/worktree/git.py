@@ -213,6 +213,21 @@ def local_branches(repo: Path) -> list[str]:
     return [line for line in text.splitlines() if line]
 
 
+def branches_and_head(repo: Path) -> tuple[list[str], str | None]:
+    """``local_branches`` and ``current_branch`` from one git process (``%(HEAD)`` marks the checked-out one).
+
+    Only a repository without commits, where HEAD names a branch that does not exist yet, asks again.
+    """
+    # Not ``out``: stripping the output would take the first line's marker (a space) with it.
+    text = git("for-each-ref", "--format=%(HEAD)%(refname:short)", "refs/heads/", cwd=repo).stdout
+    branches, head = [], None
+    for line in text.splitlines():
+        if line[1:]:
+            branches.append(line[1:])
+            head = line[1:] if line[0] == "*" else head
+    return branches, head if branches else current_branch(repo)
+
+
 def is_dirty(directory: Path) -> bool:
     """Whether the working tree has staged, unstaged or untracked (non-ignored) changes."""
     return bool(out("status", "--porcelain", "--untracked-files=normal", cwd=directory))

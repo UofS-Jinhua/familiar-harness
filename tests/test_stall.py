@@ -28,6 +28,12 @@ NOTES = "## Next\nTry a different check.py implementation.\n\n## Do not retry\nR
 
 
 @pytest.fixture(autouse=True)
+def stops_at_once(monkeypatch):
+    """Without the fresh session a stall gets first (tests/test_stall_progress.py)."""
+    monkeypatch.setenv("FAMILIAR_RULES", "all,-stall-restart")
+
+
+@pytest.fixture(autouse=True)
 def checker(project):
     (project / "check.py").write_text(
         'import sys\nfrom pathlib import Path\nsys.exit(int(Path("state.txt").read_text(encoding="utf-8")))\n',

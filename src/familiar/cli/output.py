@@ -9,7 +9,6 @@ Two Windows problems, one place to solve them:
 """
 
 import sys
-from pathlib import Path
 
 from familiar.config import home_dir
 
@@ -29,6 +28,3 @@ def prepare_streams(log_name: str = "ui.log") -> None:
             except (ValueError, OSError):  # already detached, or not a real file
                 pass
 
-
-def log_path(name: str = "ui.log") -> Path:
-    return home_dir() / name

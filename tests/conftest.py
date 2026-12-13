@@ -9,6 +9,7 @@ from scripted_server import ScriptedLLM  # noqa: E402
 from tailnet_stand_in import world  # noqa: E402, F401  (the stand-in tailscale, a fixture for every test)
 
 from familiar.models.registry import ModelSpec, Provider, Registry, RoleSpec  # noqa: E402
+from familiar.tools import web as web_tools  # noqa: E402
 
 
 def rules_except(*names: str) -> str:
@@ -17,7 +18,7 @@ def rules_except(*names: str) -> str:
 
     from familiar.agent.rules import default_rules
 
-    found = {rule.name for rule in default_rules()}
+    found = {rule.name for rule in default_rules() if not rule.opt_in}  # an opt-in rule stays off, as by default
     for path in (Path(__file__).parents[1] / "src" / "familiar").rglob("*.py"):
         found.update(re.findall(r'feature\("([a-z-]+)"', path.read_text(encoding="utf-8")))
     return ",".join(sorted(found - set(names)))
@@ -33,6 +34,8 @@ def isolated_home(tmp_path, monkeypatch):
     # A run's own test command (the paper's runner sets one) must not change what tests detect.
     monkeypatch.delenv("FAMILIAR_TEST_COMMAND", raising=False)
     monkeypatch.delenv("LOCALAGENT_TEST_COMMAND", raising=False)
+    # What one test's DuckDuckGo refused or found must not reach the next (two may get the same port).
+    monkeypatch.setattr(web_tools, "_ddg_guard", web_tools._DuckDuckGoGuard())
     return home
 
 

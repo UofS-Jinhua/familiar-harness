@@ -14,7 +14,7 @@ from fastapi import APIRouter, Body, HTTPException
 from familiar.config import get_secret, registry_path, save_secret
 from familiar.models import make_client
 from familiar.models.auto import loaded_model
-from familiar.models.discovery import discover, is_lmstudio
+from familiar.models.discovery import discover, forget_loaded, is_lmstudio
 from familiar.models.presets import PRESETS, chat_models, normalize_base_url, spec_from_discovery
 from familiar.models.probe import run_quick_probes
 from familiar.models.sync import forget_sync, sync_local_models
@@ -148,6 +148,7 @@ def make_router(auth: Any) -> APIRouter:
             for model in models:
                 del registry.models[model]
             del registry.providers[name]
+            forget_sync()  # a provider added again under this name starts afresh
             _save(registry)
             if forget_key and provider.api_key_env and get_secret(provider.api_key_env):
                 save_secret(provider.api_key_env, "")
@@ -159,6 +160,7 @@ def make_router(auth: Any) -> APIRouter:
         provider = registry.providers.get(name)
         if provider is None:
             raise HTTPException(404, f"no provider {name!r}")
+        forget_loaded()  # the user asks now, often right after starting the server: no "down a moment ago"
         try:
             found = chat_models(discover(provider))
         except ConnectionError as e:

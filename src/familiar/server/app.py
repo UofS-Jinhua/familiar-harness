@@ -60,8 +60,7 @@ from familiar.tools.base import ToolError
 from familiar.tools.comfyui import load_presets
 from familiar.tools import images as image_service
 from familiar.tools.search import list_files
-from familiar.tools.web import DEEPSEEK_KEY_ENV, WebSettings, describe_settings
-from familiar.tools.web import search as web_search
+from familiar.tools.web import DEEPSEEK_KEY_ENV, SearchProvider, WebSettings, describe_settings, search_chain
 from familiar.worktree import ChatWorktree, git
 from familiar.worktree import cleanup, direct
 from familiar.worktree import manager as wm
@@ -364,9 +363,7 @@ def create_app(token: str | None = None, store: Store | None = None, static_dir:
 
     @app.get("/api/repo", dependencies=[api])
     def repo(work_dir: str = Query(...)) -> dict[str, Any]:
-        payload = status_payload(work_dir)
-        payload["branches"] = git.local_branches(Path(payload["repo"])) if payload["repo"] else []
-        return payload
+        return status_payload(work_dir)  # its branches too: one git process lists them and the current one
 
     def _init_target(work_dir: str) -> Path:
         root = Path(work_dir).expanduser().resolve()
@@ -420,7 +417,7 @@ def create_app(token: str | None = None, store: Store | None = None, static_dir:
             raise HTTPException(400, str(e)) from e
         payload = status_payload(repo)
         hub.publish({"type": "repo", "work_dir": str(repo), **payload}, remember=False)
-        return {**payload, "branches": git.local_branches(repo)}
+        return payload
 
     @app.get("/api/skills", dependencies=[api])
     def skills(work_dir: str = Query(...)) -> dict[str, Any]:
@@ -690,20 +687,53 @@ def create_app(token: str | None = None, store: Store | None = None, static_dir:
 
     @app.put("/api/web", dependencies=[api])
     def put_web_settings(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
-        """Change the web tools' settings; ``api_key`` goes to secrets.env and is never sent back."""
-        settings = WebSettings(enabled=bool(body.get("enabled", True)), search=str(body.get("search") or ""),
-                               url=str(body.get("url") or "").strip(),
-                               api_key_env=str(body.get("api_key_env") or "").strip(),
-                               fallback=str(body.get("fallback") or ""))
+        """Change the web tools' settings; API keys go to secrets.env and are never sent back."""
+        current = WebSettings.load()
+        default_results = (body["default_results"] if "default_results" in body and body["default_results"] is not None
+                           else current.default_results)
+        fallback_min = (body["fallback_min_results"]
+                        if "fallback_min_results" in body and body["fallback_min_results"] is not None
+                        else current.fallback_min_results)
         try:
+            keys_to_save: list[tuple[str, str]] = []
+            if "providers" in body:
+                raw_providers = body["providers"]
+                if not isinstance(raw_providers, list):
+                    raise ValueError("providers must be a list")
+                providers: list[SearchProvider] = []
+                for entry in raw_providers:
+                    if not isinstance(entry, dict):
+                        raise ValueError("each provider must be an object")
+                    p = SearchProvider(
+                        backend=str(entry.get("backend") or "").strip(),
+                        ask=bool(entry.get("ask", False)),
+                        url=str(entry.get("url") or "").strip(),
+                        api_key_env=str(entry.get("api_key_env") or "").strip(),
+                    )
+                    providers.append(p)
+                    key_val = str(entry.get("api_key") or "").strip()
+                    if key_val:
+                        if not p.key_env:
+                            raise ValueError(f"{p.backend} takes no API key")
+                        keys_to_save.append((p.key_env, key_val))
+                settings = WebSettings(enabled=bool(body.get("enabled", True)), providers=providers,
+                                       default_results=default_results, fallback_min_results=fallback_min)
+            else:
+                settings = WebSettings(enabled=bool(body.get("enabled", True)), search=str(body.get("search") or ""),
+                                       url=str(body.get("url") or "").strip(),
+                                       api_key_env=str(body.get("api_key_env") or "").strip(),
+                                       fallback=str(body.get("fallback") or ""),
+                                       default_results=default_results, fallback_min_results=fallback_min)
+                if str(body.get("api_key") or "").strip():
+                    if not settings.key_env:
+                        raise ValueError(f"{settings.search} takes no API key")
+                    keys_to_save.append((settings.key_env, str(body["api_key"])))
             settings.save()
-            if str(body.get("api_key") or "").strip():
-                if not settings.key_env:
-                    raise ValueError(f"{settings.search} takes no API key")
-                save_secret(settings.key_env, str(body["api_key"]))
-            if str(body.get("deepseek_key") or "").strip():  # the fallback's key, when search itself is elsewhere
+            for env_name, secret_val in keys_to_save:
+                save_secret(env_name, secret_val)
+            if str(body.get("deepseek_key") or "").strip():  # legacy fallback key field
                 save_secret(DEEPSEEK_KEY_ENV, str(body["deepseek_key"]))
-        except ValueError as e:
+        except (ValueError, TypeError) as e:
             raise HTTPException(400, str(e)) from None
         return describe_settings(settings)
 
@@ -711,10 +741,10 @@ def create_app(token: str | None = None, store: Store | None = None, static_dir:
     def try_web_search(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         """Search once with the saved settings, so the settings page can show that they work."""
         try:
-            results = web_search(WebSettings.load(), str(body.get("query") or "Familiar"), 5)
+            results, note, source = search_chain(WebSettings.load(), str(body.get("query") or "Familiar"), fresh=True)
         except ToolError as e:
             raise HTTPException(502, str(e)) from None
-        return {"results": [asdict(r) for r in results]}
+        return {"results": [asdict(r) for r in results], "note": note, "source": source}
 
     def _providers() -> dict[str, Any]:
         try:

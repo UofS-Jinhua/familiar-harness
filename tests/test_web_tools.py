@@ -48,6 +48,7 @@ DDG_LITE = """<html><body><table>
 class TheWeb:
     def __init__(self):
         self.hits: dict[str, int] = {}
+        self.mood: tuple[int, dict[str, str]] = (200, {})  # what /moody/ answers
         self.requests: list[tuple[str, str, dict, bytes]] = []
         web = self
 
@@ -89,8 +90,13 @@ class TheWeb:
                 elif path == "/one/":  # DuckDuckGo finding a single page
                     self.reply(200, DDG_LITE.split("<tr><td><a rel=\"nofollow\" href=\"https://duckduckgo.com/y.js")[0]
                                + "</table></body></html>", "text/html")
+                elif path == "/empty/":  # DuckDuckGo succeeding with zero results
+                    self.reply(200, "<html><body><table></table></body></html>", "text/html")
                 elif path == "/busy/":
                     self.reply(429, "slow down", "text/plain")
+                elif path == "/moody/":  # DuckDuckGo refusing or not, as the test says: (status, headers)
+                    status, headers = web.mood
+                    self.reply(status, DDG_LITE if status == 200 else "anomaly", "text/html", headers)
                 elif path == "/app":  # a page that is all script
                     self.reply(200, "<html><body><div id='root'></div><script>render()</script></body></html>",
                                "text/html")
@@ -126,6 +132,48 @@ class TheWeb:
                     self.reply(200, json.dumps({"results": [{"title": f"Tavily: {asked['query']}",
                                                              "url": "https://example.org/t", "content": "t"}]}),
                                "application/json")
+                elif path == "/tavily/extract":
+                    if self.headers.get("Authorization") != "Bearer tavily-key":
+                        return self.reply(401, "", "application/json")
+                    asked = json.loads(body)
+                    target = asked["urls"][0] if isinstance(asked["urls"], list) else asked["urls"]
+                    if target.endswith("/unreadable"):
+                        return self.reply(200, json.dumps({"results": [],
+                                                           "failed_results": [{"url": target, "error": "blocked"}]}),
+                                          "application/json")
+                    self.reply(200, json.dumps({"results": [{"url": target, "raw_content": f"tavily body of {target}"}],
+                                                "failed_results": []}), "application/json")
+                elif path == "/exa":
+                    if self.headers.get("x-api-key") != "exa-key":
+                        return self.reply(401, '{"error":"bad key"}', "application/json")
+                    asked = json.loads(body)
+                    hits = [
+                        {"title": f"Exa: {asked['query']}", "url": "https://example.org/e1",
+                         "highlights": ["first highlight", "second <b>highlight</b>"]},
+                        {"title": "Exa text fallback", "url": "https://example.org/e2",
+                         "text": "fallback body text"},
+                    ]
+                    self.reply(200, json.dumps({"results": hits[: asked["numResults"]]}), "application/json")
+                elif path == "/exa/one":
+                    if self.headers.get("x-api-key") != "exa-key":
+                        return self.reply(401, '{"error":"bad key"}', "application/json")
+                    asked = json.loads(body)
+                    self.reply(200, json.dumps({"results": [
+                        {"title": f"Exa 1: {asked['query']}", "url": "https://example.org/e1", "highlights": ["h1"]},
+                    ]}), "application/json")
+                elif path == "/exa/contents":
+                    if self.headers.get("x-api-key") != "exa-key":
+                        return self.reply(401, '{"error":"bad key"}', "application/json")
+                    asked = json.loads(body)
+                    target = asked["urls"][0]
+                    if target.endswith(("/exa-fail", "/unreadable")):
+                        return self.reply(200, json.dumps({
+                            "results": [],
+                            "statuses": [{"id": target, "status": "error", "error": {"tag": "NO_CONTENT_FOUND"}}],
+                        }), "application/json")
+                    self.reply(200, json.dumps({"results": [
+                        {"url": target, "title": "Exa Page", "text": f"exa body of {target}"},
+                    ]}), "application/json")
                 else:
                     self.reply(404, "not here", "text/plain")
 
@@ -161,8 +209,10 @@ def tools(settings):
 def test_a_page_comes_back_as_its_readable_text_with_links(web):
     fetch = tools(WebSettings())["WebFetch"]
 
-    text = fetch.call({"url": f"{web.url}/moved"})
+    out = fetch.call({"url": f"{web.url}/moved"})
+    text = out.text
 
+    assert out.source == "direct"
     assert text.startswith(f"Speculative decoding & you\n{web.url}/article · ")  # the address it ended up at
     assert "# Speculative decoding" in text
     assert "A small draft model proposes tokens; the target model verifies them in one batch." in text
@@ -180,17 +230,18 @@ def test_a_page_without_a_main_part_keeps_everything_but_the_chrome():
 
 
 def test_a_page_in_gbk_is_read_by_its_meta_charset(web):
-    text = tools(WebSettings())["WebFetch"].call({"url": f"{web.url}/gbk"})
-    assert text.startswith("投机解码\n") and "草稿模型先猜，目标模型一次验证。" in text
+    out = tools(WebSettings())["WebFetch"].call({"url": f"{web.url}/gbk"})
+    assert out.source == "direct"
+    assert out.text.startswith("投机解码\n") and "草稿模型先猜，目标模型一次验证。" in out.text
 
 
 def test_a_long_page_is_read_in_parts_and_downloaded_once(web):
     fetch = tools(WebSettings())["WebFetch"]
 
-    first = fetch.call({"url": f"{web.url}/long.txt"})
+    first = fetch.call({"url": f"{web.url}/long.txt"}).text
     assert "line 00000" in first and f"showing 0–{PAGE_CHARS:,}" in first
     assert f"WebFetch(url, start={PAGE_CHARS})" in first
-    rest = fetch.call({"url": f"{web.url}/long.txt", "start": PAGE_CHARS * 2})
+    rest = fetch.call({"url": f"{web.url}/long.txt", "start": PAGE_CHARS * 2}).text
     assert "line 02499" in rest and "more characters" not in rest
     assert web.hits["/long.txt"] == 1
     with pytest.raises(ToolError, match="past the end"):
@@ -198,7 +249,7 @@ def test_a_long_page_is_read_in_parts_and_downloaded_once(web):
 
 
 def test_a_pdf_is_read_as_its_text(web):
-    text = tools(WebSettings())["WebFetch"].call({"url": f"{web.url}/paper.pdf"})
+    text = tools(WebSettings())["WebFetch"].call({"url": f"{web.url}/paper.pdf"}).text
     assert text.startswith("PDF, 2 pages\n")
     assert "--- page 1 ---\nSpeculative decoding" in text and "Results table" in text
 
@@ -216,10 +267,11 @@ def test_what_cannot_be_read_says_why(web):
 def test_duckduckgo_results_lead_to_the_real_addresses_without_ads(web):
     settings = WebSettings(url=f"{web.url}/lite/")
 
-    text = tools(settings)["WebSearch"].call({"query": "speculative decoding"})
+    out = tools(settings)["WebSearch"].call({"query": "speculative decoding"})
 
-    assert text == ("1. Speculative decoding guide\n   https://example.org/spec\n   How a draft model speeds up generation.\n"
-                    "2. Fast Inference from Transformers\n   https://arxiv.org/abs/2211.17192\n   Leviathan et al.")
+    assert out.source == "DuckDuckGo"
+    assert out.text == ("1. Speculative decoding guide\n   https://example.org/spec\n   How a draft model speeds up generation.\n"
+                        "2. Fast Inference from Transformers\n   https://arxiv.org/abs/2211.17192\n   Leviathan et al.")
     method, _, _, body = web.requests[-1]
     assert method == "POST" and parse_qs(body.decode()) == {"q": ["speculative decoding"]}
 
@@ -247,6 +299,22 @@ def test_searxng_brave_and_tavily(web, isolated_home):
     [hit] = search(WebSettings(search="tavily", url=f"{web.url}/tavily", api_key_env="MY_TAVILY"), "draft models")
     assert hit.title == "Tavily: draft models"
 
+    exa = WebSettings(search="exa", url=f"{web.url}/exa")
+    with pytest.raises(ToolError, match="EXA_API_KEY"):
+        search(exa, "semantic retrieval")
+    save_secret("EXA_API_KEY", "wrong")
+    with pytest.raises(ToolError, match="HTTP 401"):
+        search(exa, "semantic retrieval")
+    save_secret("MY_EXA", "exa-key")
+    hits = search(WebSettings(search="exa", url=f"{web.url}/exa", api_key_env="MY_EXA"), "semantic retrieval", 2)
+    assert [(h.title, h.url, h.snippet) for h in hits] == [
+        ("Exa: semantic retrieval", "https://example.org/e1", "first highlight second highlight"),
+        ("Exa text fallback", "https://example.org/e2", "fallback body text"),
+    ]
+    method, _, _, body = web.requests[-1]
+    assert method == "POST"
+    assert json.loads(body) == {"query": "semantic retrieval", "numResults": 2, "contents": {"highlights": True}}
+
 
 def test_the_settings_decide_which_tools_exist(isolated_home, registry, project):
     agent = Agent(registry, project)
@@ -268,6 +336,11 @@ def test_the_settings_decide_which_tools_exist(isolated_home, registry, project)
     assert "BRAVE_API_KEY" in agent.workspace.hidden_env  # commands the agent runs cannot read the search key
     agent.close()
 
+    WebSettings(search="exa").save()
+    agent = Agent(registry, project)
+    assert "EXA_API_KEY" in agent.workspace.hidden_env
+    agent.close()
+
     read_only = [t.name for t in make_tools(Workspace(project), read_only=True, web=WebSettings())]
     assert read_only == ["Read", "RunTests", "Grep", "Glob", "WebSearch", "WebFetch"]  # they change nothing
 
@@ -275,7 +348,8 @@ def test_the_settings_decide_which_tools_exist(isolated_home, registry, project)
 def test_a_task_reads_a_page_and_the_prompt_says_to_look_things_up(isolated_home, llm, registry, project, web):
     llm.add_tool_calls([("WebFetch", {"url": f"{web.url}/article"})])
     llm.add_tool_calls([("finish", {"success": True, "summary": "The target model verifies drafts in one batch."})])
-    agent = Agent(registry, project)
+    events = []
+    agent = Agent(registry, project, on_event=events.append)
 
     assert agent.run("how does speculative decoding verify drafts?").success
 
@@ -283,6 +357,8 @@ def test_a_task_reads_a_page_and_the_prompt_says_to_look_things_up(isolated_home
     assert "WebSearch" in system and "name the URLs" in system
     [page] = [m["content"] for m in llm.requests[-1]["messages"] if m["role"] == "tool"]
     assert "verifies them in one batch" in page
+    fetch_results = [e for e in events if e["type"] == "tool_result" and e["name"] == "WebFetch"]
+    assert len(fetch_results) == 1 and fetch_results[0]["source"] == "direct"
     agent.close()
 
 
@@ -301,6 +377,15 @@ def test_the_settings_page_stores_the_key_and_never_shows_it(isolated_home, tmp_
 
         tried = client.post("/api/web/search", headers=auth, json={"query": "draft"})
         assert tried.status_code == 200 and tried.json()["results"][0]["url"] == "https://example.org/b"
+
+        saved_exa = client.put("/api/web", headers=auth, json={"search": "exa", "url": f"{web.url}/exa",
+                                                               "api_key": "exa-key"})
+        assert saved_exa.status_code == 200 and saved_exa.json()["has_key"] and saved_exa.json()["key_env"] == "EXA_API_KEY"
+        assert "exa" in saved_exa.json()["backends"]
+        assert read_secrets()["EXA_API_KEY"] == "exa-key"
+        assert "exa-key" not in client.get("/api/web", headers=auth).text
+        tried_exa = client.post("/api/web/search", headers=auth, json={"query": "draft"})
+        assert tried_exa.status_code == 200 and tried_exa.json()["results"][0]["url"] == "https://example.org/e1"
 
         assert client.put("/api/web", headers=auth, json={"search": "bing"}).status_code == 400
         assert client.put("/api/web", headers=auth, json={"search": "searxng"}).status_code == 400

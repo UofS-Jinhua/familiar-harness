@@ -60,6 +60,7 @@ class RunRequest:
     memory_to_cloud: bool = True
     chat_history_search: bool = False
     plan_approval: bool = False  # ask about the task's first plan before going on (H2h; Settings → General)
+    step_driver: bool = False  # settle the plan's current step before writing on (H48; Settings → General)
     chapter_sessions: bool = DEFAULT_CHAPTER_SESSIONS
     subtasks: bool = True  # offer the Task tool (a sub-agent with its own context)
     mode: str = "code"  # "research" (agent/research.py), or "auto": the model picks one (agent/automode.py)
@@ -75,6 +76,7 @@ class RunRequest:
         self.memory_to_cloud = self.memory_to_cloud is not False
         self.chat_history_search = self.chat_history_search is True
         self.plan_approval = self.plan_approval is True
+        self.step_driver = self.step_driver is True
         self.chapter_sessions = chapter_sessions_setting(self.chapter_sessions)
 
 
@@ -254,6 +256,7 @@ class TaskRunner:
                 chapter_review=request.chapter_review,
                 chat_history_search=request.chat_history_search,
                 plan_approval=request.plan_approval,
+                step_driver=request.step_driver,
                 chapter_sessions=request.chapter_sessions,
                 extension_approver=self.approvals.ask if not request.by_device else None,
             )
@@ -349,15 +352,17 @@ def status_payload(work_dir: str | Path) -> dict[str, Any]:
     """``repo_status`` as JSON-friendly data; Familiar's own folders (scratch, Chat) are never a repository."""
     if is_scratch(Path(work_dir)):
         return {"repo": None, "branch": None, "dirty_files": 0, "pending": [], "direct_commits": False,
-                "location": None}
+                "location": None, "branches": []}
     status = repo_status(work_dir)
+    direct = bool(status.repo) and commits_directly(status.repo)
     return {
         "repo": str(status.repo) if status.repo else None,
         "branch": status.branch,
         "dirty_files": status.dirty_files,
         "pending": [asdict(p) for p in status.pending],
         # Initialized by Familiar (worktree/direct.py): new chats work in the folder, each task committed there.
-        "direct_commits": bool(status.repo) and commits_directly(status.repo),
+        "direct_commits": direct,
         # Where a new session works by default, as chosen for this repository (H30).
-        "location": location(status.repo) if status.repo else None,
+        "location": location(status.repo, direct) if status.repo else None,
+        "branches": status.branches,  # for the branch picker
     }

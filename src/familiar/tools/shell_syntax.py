@@ -8,6 +8,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 import re
+import shutil
 
 
 @dataclass
@@ -625,6 +626,57 @@ def _unquoted_eval_prose(words: list[Word], flag_index: int) -> str:
     return ""
 
 
+# Words a shell runs without looking on PATH. Measured on the H48 runs: a step's check was `each building appears
+# in screenshot`; the program tried it 18 times ("the command does not exist here") and the step never moved.
+_BUILTINS = {"cd", "export", "source", "set", "unset", "test", "true", "false", "exit", "eval", "exec", "read",
+             "wait", "type", "command", "alias", "pushd", "popd", "shift", "trap", "ulimit", "umask", "times"}
+_PLAIN_WORD = re.compile(r"[A-Za-z]+[,.;:]?")
+_FIRST_WORD = re.compile(r"[A-Za-z][\w.-]*")
+_DOCUMENT = re.compile(r"\.(html?|md|css|json|txt|png|svg)$", re.IGNORECASE)  # never a program to run
+# A verb that says how a run should turn out, where a command takes its arguments. Measured on an H48 run:
+# `npm run build succeeds and http://localhost:5173 renders` was run as written (vite got the words as arguments),
+# failed every time, and the step could not be verified; `npx vite build succeeds on skeleton` the same. Later runs:
+# `node tmp/shots.mjs x.html reports fps and no errors` (still "failing" at the end), `node tmp/smoke.mjs → exit 0 ...`.
+_OUTCOMES = {"succeeds", "passes", "renders", "works", "exits", "loads", "shows", "appears", "compiles",
+             "reports", "prints", "returns", "\u2192", "\u21d2"}  # the last two are arrows
+# Runners whose bare arguments name tests or targets: such a word may be one (`npx vitest run renders`).
+_NAMED_TARGETS = {"vitest", "jest", "playwright", "mocha", "cargo", "go", "ctest", "make", "just"}
+
+
+def _english_prose(words: list[Word], root: str | Path) -> str:
+    """A sentence in place of a command: a first word that is no program here, then three or more plain words.
+
+    Plain: letters only (a comma or the like may follow), unquoted, so no option, path, file, number or setting.
+    The first word is looked up as the shell would (a builtin, a file in the project, PATH); a program that
+    exists is never prose here, and a page or document is never a program (``index.html exists and renders``).
+    """
+    if (len(words) < 4 or any(w.source != w.value for w in words) or not _FIRST_WORD.fullmatch(words[0].value)
+            or not all(_PLAIN_WORD.fullmatch(w.value) for w in words[1:])):
+        return ""
+    first = words[0].value
+    if not _DOCUMENT.search(first) and (
+            first.lower() in _BUILTINS or (Path(root) / first).exists() or shutil.which(first)):
+        return ""
+    return f"`{first}` is no program here and the words after it are plain words: it reads as a description"
+
+
+def _outcome_prose(words: list[Word], root: str | Path) -> str:
+    """A command followed by how it should turn out: ``npm run build succeeds``.
+
+    Not after an option (``-k passes``), quoted, a file here, or an argument of a program that takes free text
+    or the names of tests and targets, or of a script of the project, which takes what it likes.
+    """
+    names = {command_name([w]) for w in words}
+    if command_name([words[0]]) in _TEXT_PROGRAMS or names & _NAMED_TARGETS or (Path(root) / words[0].value).is_file():
+        return ""
+    for before, word in zip(words, words[1:]):
+        if (word.source == word.value and word.value.rstrip(",.;:") in _OUTCOMES and not before.value.startswith("-")
+                and not (Path(root) / word.value).exists()):
+            return (f"`{word.value}` after `{words[0].value}` says how the run should turn out; the command would "
+                    "receive it as an argument")
+    return ""
+
+
 def not_a_command(command: str, root: str | Path) -> str:
     """Why *command* reads as a description rather than a command, or ``""``.
 
@@ -645,6 +697,12 @@ def not_a_command(command: str, root: str | Path) -> str:
         cjk = _cjk_prose(word_objs, root)
         if cjk:
             return cjk
+        english = _english_prose(word_objs, root)
+        if english:
+            return english
+        outcome = _outcome_prose(word_objs, root)
+        if outcome:
+            return outcome
         name = command_name([Word(words[0], words[0])])
         program = "python" if name.startswith("python") or name == "py" else name
         if program not in SCRIPT_RUNNERS:

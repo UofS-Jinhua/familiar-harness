@@ -102,7 +102,6 @@ def test_a_projects_steps_add_up_per_model_weighted_by_tokens(llm, registry, pro
     # Step 1 is a session's start (its cache share unknown, so left out); step 2 took the 2,000 before it.
     assert model["cache_hit"] == 2_000 / 4_000 and model["cache_estimated"]
     assert model["prompt_tokens"] == 6_000 and model["completion_tokens"] == 200
-    assert view["all_models"][0]["steps"] == 3
     assert view["spend"] == {"project": 0.0, "today": 0.0, "last_30_days": 0.0, "all": 0.0}
     store.close()
 

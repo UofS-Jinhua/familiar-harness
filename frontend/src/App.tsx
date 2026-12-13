@@ -47,6 +47,7 @@ import { calendarRegions } from "./homeCalendar";
 import { LanguageContext, useText, type UiLanguage } from "./language";
 import { applyTheme, useDark, type ThemeChoice } from "./theme";
 import { liveReducer } from "./live";
+import { pollWhileVisible } from "./poll";
 import { pendingRequests, stopStage, taskAttachments } from "./timeline";
 
 type QuickKind = "palette" | "models" | "machines" | "recent" | "theme" | "steps" | "cost" | "mode";
@@ -158,8 +159,7 @@ export function App() {
         .catch(() => {});
     };
     poll();
-    const timer = setInterval(poll, 5000);
-    return () => clearInterval(timer);
+    return pollWhileVisible(poll, 5000);
   }, []);
   const [viewing, setViewing] = useState<AttachmentInfo | null>(null);
   /** An example chosen on the empty Chat page, on its way into the message box. */
@@ -400,10 +400,10 @@ export function App() {
     let cancelled = false;
     const load = () => api.projects().then((p) => !cancelled && setProjectList(p)).catch(() => undefined);
     load();
-    const timer = setInterval(load, 10000);
+    const stop = pollWhileVisible(load, 10000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [refreshTick, subtaskTick]);
 
@@ -415,10 +415,10 @@ export function App() {
       api.repo(workDir).then((r) => !cancelled && setRepo(r)).catch((e) => !cancelled && setError(String(e.message ?? e)));
     };
     load();
-    const timer = setInterval(load, 10000);
+    const stop = pollWhileVisible(load, 10000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      stop();
     };
   }, [workDir, refreshTick]);
 
@@ -679,6 +679,7 @@ export function App() {
       max_cost: maxCost, edit_diagnostics: editDiagnostics, memory_to_cloud: settings.memory_to_cloud !== false,
       chat_history_search: settings.chat_history_search === true,
       plan_approval: settings.plan_approval === true,
+      step_driver: settings.step_driver === true,
       chapter_sessions: settings.chapter_sessions,
       chapter_review: settings.chapter_review,
       step_extension: stepExtension ? "auto" : "off",
@@ -1336,6 +1337,7 @@ export function App() {
           editDiagnostics, onEditDiagnostics: (on) => remember({ edit_diagnostics: on ? null : false }),
           stepExtension, onStepExtension: (on) => remember({ step_extension: on ? null : "off" }),
           planApproval: settings.plan_approval === true, onPlanApproval: (on) => remember({ plan_approval: on ? true : null }),
+          stepDriver: settings.step_driver === true, onStepDriver: (on) => remember({ step_driver: on ? true : null }),
           stepReview, onStepReview: (value) => remember({ step_review: value === "auto" ? null : value }),
           cloud: hasCloudSwitch ? allowCloud : undefined, onCloud: (on) => remember({ allow_cloud: on }),
           steps: maxSteps, onSteps: (value) => remember({ max_steps: value }),

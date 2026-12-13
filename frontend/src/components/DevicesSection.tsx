@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { api, type ChatRecord, type DeviceInfo, type ProjectsView } from "../api";
+import { pollWhileVisible } from "../poll";
 import { Codicon } from "./Codicon";
 import { basename } from "./ProjectMenu";
 import { RowSash } from "./Sash";
@@ -59,8 +60,7 @@ export function DevicesSection({ open: openChat, active, onSettings, folded, onF
       .then((r) => { cache.devices = r.devices; cache.error = r.error; setDevices(r.devices); setError(r.error); })
       .catch((e) => { cache.error = String(e.message ?? e); setError(cache.error); });
     load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return pollWhileVisible(load, REFRESH_MS);
   }, [folded]);
   const sharing = (devices ?? []).filter((d) => d.sharing);
   const silent = (devices ?? []).filter((d) => !d.sharing);
@@ -117,8 +117,7 @@ function DeviceGroup({ device, open, active }: { device: DeviceInfo; open: (chat
       .then((t) => { cache.trees.set(device.address, t); setTree(t); setError(""); })
       .catch((e) => setError(String(e.message ?? e)));
     load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return pollWhileVisible(load, REFRESH_MS);
   }, [expanded, device.address]);
   const projects = tree ? [...tree.projects, ...(tree.scratch?.chats?.length ? [tree.scratch] : [])] : [];
   return (

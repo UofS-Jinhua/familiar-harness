@@ -426,19 +426,20 @@ class NativePet:
             size = g.MeasureString(label, font)
             box_w = min(width - 2, int(size.Width + 18 * scale))
             box_h = int(20 * scale)
-            left, top, radius = (width - box_w) // 2, band - box_h - int(3 * scale), box_h // 2
+            left, top = (width - box_w) // 2, band - box_h - int(3 * scale)
             path = GraphicsPath()
             path.AddArc(left, top, box_h, box_h, 90, 180)
             path.AddArc(left + box_w - box_h, top, box_h, box_h, 270, 180)
             path.CloseFigure()
             r, gr, b = BUBBLE_COLORS.get(self._state["state"], (40, 40, 48))
-            g.FillPath(SolidBrush(Color.FromArgb(232, r, gr, b)), path)
+            fill, ink = SolidBrush(Color.FromArgb(232, r, gr, b)), SolidBrush(Color.White)
+            g.FillPath(fill, path)
             centered = StringFormat()
             centered.Alignment = centered.LineAlignment = StringAlignment.Center
             centered.Trimming = StringTrimming.EllipsisCharacter
-            g.DrawString(label, font, SolidBrush(Color.White), RectangleF(left + 4, top, box_w - 8, box_h), centered)
-            path.Dispose()
-            font.Dispose()
+            g.DrawString(label, font, ink, RectangleF(left + 4, top, box_w - 8, box_h), centered)
+            for handle in (path, font, fill, ink, centered):  # every frame makes new ones: give the GDI+ handles back
+                handle.Dispose()
         g.Dispose()
         self._present(canvas, width, height)
         canvas.Dispose()

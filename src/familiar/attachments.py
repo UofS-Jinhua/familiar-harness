@@ -9,8 +9,9 @@ junk for worktree commits, so attachments never end up in the user's history.
 How the model receives them (see ``describe`` and ``user_content``):
 - images: inline ``image_url`` parts after the task text (models without
   vision get a note instead, from ``models.openai_compat.adapt_messages``);
-- PDFs and Word documents: text extracted to ``<name>.txt`` next to the file, so Read and Grep work
-  (``pdftext`` puts a PDF's text in reading order, ``docxtext`` reads a .docx);
+- PDFs, Word documents, Excel workbooks and PowerPoint decks: text extracted to ``<name>.txt`` next
+  to the file, so Read and Grep work (``pdftext`` puts a PDF's text in reading order; ``docxtext``,
+  ``xlsxtext`` and ``pptxtext`` read the Office formats);
 - small text documents (and small PDFs): their text is included in the message;
   larger ones are only referenced, because the opening message is repeated in
   every session and a local context window is small.
@@ -40,6 +41,11 @@ IMAGE_TYPES = {".png": "image/png", ".jpg": "image/jpeg", ".jpeg": "image/jpeg",
                ".webp": "image/webp"}
 MAX_ATTACHMENT_BYTES = 64 * 1024 * 1024
 DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+PPTX_MIME = "application/vnd.openxmlformats-officedocument.presentationml.presentation"
+XLSX_SUFFIXES = (".xlsx", ".xlsm")
+PPTX_SUFFIXES = (".pptx", ".pptm")
+EXTRACTED = ("pdf", "docx", "xlsx", "pptx")  # kinds whose text is extracted to <name>.txt
 MAX_IMAGE_BYTES = 8 * 1024 * 1024  # larger images are placed as files but not sent inline
 PAGE_MAX_EDGE = 1400  # a rendered PDF page: enough to read a figure, not enough to flood the context
 INLINE_TEXT_CHARS = 8000
@@ -54,12 +60,12 @@ class Attachment:
     id: str
     name: str
     mime: str
-    kind: str  # "image", "pdf", "docx", "text" or "file"
+    kind: str  # "image", "pdf", "docx", "xlsx", "pptx", "text" or "file"
     size: int
-    pages: int = 0
+    pages: int = 0  # pages of a PDF, sheets of a workbook, slides of a deck
     chars: int = 0
     lines: int = 0
-    images: int = 0  # pictures in a .docx
+    images: int = 0  # pictures in a .docx or .pptx
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -91,6 +97,10 @@ def kind_of(name: str, data: bytes, mime: str = "") -> tuple[str, str]:
         return "pdf", "application/pdf"
     if suffix == ".docx" and data.startswith(b"PK"):
         return "docx", DOCX_MIME
+    if suffix in XLSX_SUFFIXES and data.startswith(b"PK"):
+        return "xlsx", XLSX_MIME
+    if suffix in PPTX_SUFFIXES and data.startswith(b"PK"):
+        return "pptx", PPTX_MIME
     guessed = mime or mimetypes.guess_type(name)[0] or ""
     if _looks_like_text(data):
         return "text", guessed if guessed.startswith("text/") or guessed.endswith(("json", "xml")) else "text/plain"
@@ -172,6 +182,33 @@ def docx_text(path: Path) -> tuple[str, int]:
     return _docx_text_cached(str(path), stat.st_mtime_ns, stat.st_size)
 
 
+@lru_cache(maxsize=16)
+def _xlsx_text_cached(path: str, mtime_ns: int, size: int) -> tuple[str, int]:
+    from familiar.xlsxtext import extract
+
+    return extract(Path(path).read_bytes())
+
+
+def xlsx_text(path: Path) -> tuple[str, int]:
+    """``(text, sheet count)`` of an Excel workbook in the workspace (remembered while it is unchanged)."""
+    stat = path.stat()
+    return _xlsx_text_cached(str(path), stat.st_mtime_ns, stat.st_size)
+
+
+@lru_cache(maxsize=16)
+def _pptx_text_cached(path: str, mtime_ns: int, size: int) -> tuple[str, int, int]:
+    from familiar.pptxtext import extract
+
+    text, slides, images = extract(Path(path).read_bytes())
+    return text, slides, len(images)
+
+
+def pptx_text(path: Path) -> tuple[str, int, int]:
+    """``(text, slide count, image count)`` of a PowerPoint deck in the workspace (remembered while unchanged)."""
+    stat = path.stat()
+    return _pptx_text_cached(str(path), stat.st_mtime_ns, stat.st_size)
+
+
 def data_url(data: bytes, mime: str) -> str:
     return f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
 
@@ -211,6 +248,21 @@ class AttachmentStore:
                 attachment.images = len(images)
             except Exception as e:
                 logger.warning("could not read Word document %s: %s", name, e)
+        elif kind == "xlsx":
+            from familiar.xlsxtext import extract
+
+            try:
+                text, attachment.pages = extract(data)
+            except Exception as e:
+                logger.warning("could not read Excel workbook %s: %s", name, e)
+        elif kind == "pptx":
+            from familiar.pptxtext import extract
+
+            try:
+                text, attachment.pages, images = extract(data)
+                attachment.images = len(images)
+            except Exception as e:
+                logger.warning("could not read PowerPoint deck %s: %s", name, e)
         elif kind == "text":
             text = data.decode("utf-8", "replace")
         if text is not None:
@@ -255,7 +307,7 @@ class Placed:
 
     attachment: Attachment
     path: str  # relative to the workspace root, e.g. ".la-attachments/shot.png"
-    text_path: str = ""  # extracted text of a PDF or Word document
+    text_path: str = ""  # extracted text of a PDF or Office document
     inline: str = ""  # a small document's full text
     data_url: str = ""  # an image, sent inline
 
@@ -294,8 +346,8 @@ def place(store: AttachmentStore, attachments: list[Attachment], root: Path,
         if not _same_file(target, source):
             shutil.copyfile(source, target)
         entry = Placed(attachment, f"{ATTACHMENT_DIR}/{name}")
-        text = store.text(attachment) if attachment.kind in ("pdf", "docx", "text") else None
-        if attachment.kind in ("pdf", "docx") and text is not None:
+        text = store.text(attachment) if attachment.kind in (*EXTRACTED, "text") else None
+        if attachment.kind in EXTRACTED and text is not None:
             text_target = ws.writable(str(folder / f"{name}.txt"))
             if not text_target.is_file():
                 text_target.write_text(text, encoding="utf-8")
@@ -357,6 +409,16 @@ def _line(entry: Placed) -> str:
             return f"- {entry.path}: Word document{pictures}; its text is included below."
         return (f"- {entry.path}: Word document{pictures}. Its text is in {entry.text_path} ({a.lines:,} lines): "
                 f"Read it in parts, and Grep it for specific terms.")
+    if a.kind in ("xlsx", "pptx"):
+        what = (f"Excel workbook, {a.pages} sheet(s)" if a.kind == "xlsx"
+                else f"PowerPoint deck, {a.pages} slide(s)" + (f", {a.images} image(s)" if a.images else ""))
+        if not entry.text_path:
+            return f"- {entry.path}: {what.split(',')[0]}, {_size(a.size)}; its text could not be extracted."
+        if entry.inline:
+            return f"- {entry.path}: {what}; its text is included below."
+        marks = "'# Sheet N' before each sheet" if a.kind == "xlsx" else "'--- slide N ---' before each slide"
+        return (f"- {entry.path}: {what}. Its text is in {entry.text_path} ({a.lines:,} lines, {marks}): "
+                f"Read it in parts, and Grep it for specific terms.")
     if a.kind == "text":
         if entry.inline:
             return f"- {entry.path}: text, included below."
@@ -372,6 +434,8 @@ def _figure_hint(placed: list[Placed]) -> str:
                      "are clearest there, and the '--- page N ---' line names the figures and tables on it.")
     if any(p.attachment.kind == "docx" and p.attachment.images for p in placed):
         hints.append("Read a Word document with page_number=N to see its Nth image ([image N: …] marks where it is).")
+    if any(p.attachment.kind == "pptx" and p.attachment.images for p in placed):
+        hints.append("Read a PowerPoint deck with page_number=N to see its Nth image ([image N: …] marks where it is).")
     return " ".join(hints)
 
 

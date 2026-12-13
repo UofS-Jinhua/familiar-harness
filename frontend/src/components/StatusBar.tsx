@@ -32,12 +32,13 @@ function Item({ children, title, onClick, className = "" }: {
   ) : <span className={`status-item ${className}`} title={title}>{children}</span>;
 }
 
-export type AgentMode = "auto" | "code" | "research" | "write";
-export const MODE_NAMES: Record<AgentMode, string> = { auto: "自动", code: "代码", research: "研究", write: "写作" };
+export type AgentMode = "auto" | "code" | "ask" | "research" | "write";
+export const MODE_NAMES: Record<AgentMode, string> = { auto: "自动", code: "代码", ask: "提问", research: "研究", write: "写作" };
 /** What each mode means, in Chinese (the English is in AGENT_MODES). */
 export const MODE_DETAILS: Record<AgentMode, string> = {
   auto: "任务开始前，由任务的模型读一遍任务，选定代码、研究或写作",
   code: "编辑、运行和测试项目",
+  ask: "只读：回答关于项目的问题、讨论方案，不改任何文件；要改时切回代码",
   write: "在项目里写稿：提纲、章节、摘要和版本历史",
   research: "由阅读器按问题逐篇读论文，笔记放进 notes/，回答里标注 [文件, 第 N 页]",
 };
@@ -46,6 +47,8 @@ export const MODE_DETAILS: Record<AgentMode, string> = {
 export const AGENT_MODES: [AgentMode, string, string, string][] = [
   ["auto", "Auto", "wand", "the task's model reads the task and picks Code, Research or Write before it starts"],
   ["code", "Code", "code", "edit, run and test the project"],
+  ["ask", "Ask", "comment-discussion",
+    "read-only: answer questions about the project and discuss ideas without changing any file; switch to Code to make a change"],
   ["write", "Write", "edit", "write manuscripts in the project, with outlines, chapters, summaries and version history"],
   ["research", "Research", "book",
     "a reader reads each paper for the question, its notes go to notes/, and the answer cites [file, page N]"],
@@ -196,10 +199,10 @@ export function StatusBar(props: {
           </Item>
         ) : <>
           <Item className={`toggle ${props.agentMode === "code" ? "off" : "on"}`} onClick={props.onAgentMode}
-            title={t(`${agentMode[1]}: ${agentMode[3]}. Click to choose Auto, Code, Research or Write.`, `${MODE_NAMES[agentMode[0]]}：${MODE_DETAILS[agentMode[0]]}。点击选择自动、代码、研究或写作。`)}>
+            title={t(`${agentMode[1]}: ${agentMode[3]}. Click to choose Auto, Code, Ask, Research or Write.`, `${MODE_NAMES[agentMode[0]]}：${MODE_DETAILS[agentMode[0]]}。点击选择自动、代码、提问、研究或写作。`)}>
             <Codicon name={agentMode[2]} /> {t(agentMode[1], MODE_NAMES[agentMode[0]])}
           </Item>
-          {props.agentMode !== "write" && (
+          {props.agentMode !== "write" && props.agentMode !== "ask" && (
             <button className={`status-item toggle review ${props.review ? "on" : "off"}`} aria-pressed={props.review}
               aria-haspopup="menu"
               title={t(`Review ${props.review ? `on, by ${props.reviewer || "the reviewer role"}` : "off"}: after a code task, a second pass reads the diff and the author fixes what it finds; Write skips review. Click to turn it on or off or to choose the model.`,

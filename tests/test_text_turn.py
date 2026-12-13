@@ -50,6 +50,13 @@ def test_a_reply_without_a_tool_call_gets_the_same_action_as_before(
     assert text_turn(mode, finish_reason, has_text, notes_like, idle, pending) == expected
 
 
+@pytest.mark.parametrize("finish_reason, expected", [("stop", TEXT_FINISH_VIA_GATES), ("length", TEXT_NUDGE),
+                                                    ("thinking", TEXT_NUDGE)])
+def test_an_ask_reply_is_its_answer_unless_it_was_cut_off(finish_reason, expected):
+    assert text_turn("ask", finish_reason, True, False, 1, False) == expected
+    assert skips_finish_gates("ask", finish_reason, False) is (expected == TEXT_FINISH_VIA_GATES)
+
+
 @pytest.mark.parametrize("mode, finish_reason, citations_pending, expected", [
     ("chat", "stop", False, True),
     ("chat", "stop", True, False),

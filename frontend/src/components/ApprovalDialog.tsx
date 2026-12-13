@@ -13,11 +13,34 @@ export interface ApprovalRequest {
 }
 
 type Words = [english: string, chinese: string];
+const WEB_LABELS: Record<string, string> = {
+  duckduckgo: "DuckDuckGo",
+  searxng: "SearXNG",
+  brave: "Brave",
+  tavily: "Tavily",
+  exa: "Exa",
+  deepseek: "DeepSeek",
+};
 const ONCE: Record<string, { title: Words; deny: Words; allow: Words }> = {
   paid_web: { title: ["Use DeepSeek for web search and fetch?", "用 DeepSeek 联网搜索和抓取网页？"], deny: ["No, stay free", "不用，只用免费的"], allow: ["Use DeepSeek", "使用 DeepSeek"] },
   gpu: { title: ["Make pictures on the ComfyUI machine now?", "现在用 ComfyUI 那台机器生成图片？"], deny: ["Not now, it is busy", "先不要，它正忙"], allow: ["Go ahead", "开始"] },
   hooks: { title: ["Run this project's hooks?", "运行这个项目的 hook？"], deny: ["Don't run them", "不运行"], allow: ["Run them", "运行"] },
 };
+
+function onceMeta(kind?: string): { title: Words; deny: Words; allow: Words } | undefined {
+  if (!kind) return undefined;
+  if (ONCE[kind]) return ONCE[kind];
+  if (kind.startsWith("paid_web:")) {
+    const raw = kind.slice("paid_web:".length);
+    const label = WEB_LABELS[raw] ?? raw;
+    return {
+      title: [`Use ${label} for web search and fetch?`, `用 ${label} 联网搜索和抓取网页？`],
+      deny: ["Skip it", "跳过它"],
+      allow: [`Use ${label}`, `使用 ${label}`],
+    };
+  }
+  return undefined;
+}
 
 export function ApprovalDialog({ request, onAnswer }: { request: ApprovalRequest; onAnswer: (allow: boolean) => void }) {
   const t = useText();
@@ -29,7 +52,7 @@ export function ApprovalDialog({ request, onAnswer }: { request: ApprovalRequest
     const timer = setInterval(() => setNow(Date.now()), 250);
     return () => clearInterval(timer);
   }, [request.id, extend]);
-  const once = ONCE[request.kind ?? ""];
+  const once = onceMeta(request.kind);
   return (
     <div className="modal-backdrop">
       <div className="modal approval" role="alertdialog" aria-labelledby="approval-title">

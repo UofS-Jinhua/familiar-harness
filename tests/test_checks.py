@@ -269,22 +269,34 @@ def run_plan(llm, registry, project, script):
 def test_a_passing_check_marks_the_current_step_completed(llm, registry, project):
     """H2a: the tick is the program's, on evidence; measured, a model's own plan stayed at 0 of 7 for 18 steps."""
     result, events, results = run_plan(llm, registry, project, [
-        plan_of(("first", "in_progress", STEP_CHECK), ("second", "pending", STEP_CHECK)),
+        plan_of(("first", "in_progress", STEP_CHECK), ("second", "pending", OTHER_CHECK)),
         ("Bash", {"command": STEP_CHECK}),  # nothing written yet: a command that passes anyway proves no work
         write_file("a.txt"),
         ("Bash", {"command": f"FOO=1 {STEP_CHECK} 2>&1"}),  # the same check, written another way
-        ("Bash", {"command": STEP_CHECK}),  # the second step has the same check, and nothing was written for it
+        ("Bash", {"command": OTHER_CHECK}),  # the second step's check, and nothing was written for it yet
         write_file("b.txt"),
-        ("Bash", {"command": STEP_CHECK}),
+        ("Bash", {"command": OTHER_CHECK}),
         ("finish", {"success": True, "summary": "done"})])
     assert "[plan:" not in results[1] and "plan 0/2 done]" in results[1]
     assert (f"[plan: step 1 is verified by `{STEP_CHECK}` and marked completed. Next: 2. second (check: "
-            f"`{STEP_CHECK}`)]") in results[3] and results[3].endswith("plan 1/2 done]")
+            f"`{OTHER_CHECK}`)]") in results[3] and results[3].endswith("plan 1/2 done]")
     assert "[plan:" not in results[4]
     assert "[plan: step 2 is verified" in results[6] and "Every step of the plan is completed.]" in results[6]
     plans = [e for e in events if e["type"] == "plan"]
     assert [[s["by"] for s in p["steps"]] for p in plans] == [["", ""], ["check", ""], ["check", "check"]]
     assert result.verdict == "verified" and result.plan.startswith(f"1. [x] first (check: `{STEP_CHECK}`, passed)")
+
+
+def test_a_check_two_steps_name_ticks_neither(llm, registry, project):
+    """H48: one pass cannot tell which of two steps naming the same check it proves (it used to tick them in turn)."""
+    _, events, results = run_plan(llm, registry, project, [
+        plan_of(("first", "in_progress", STEP_CHECK), ("second", "pending", STEP_CHECK)),
+        write_file("a.txt"), ("Bash", {"command": STEP_CHECK}),
+        write_file("b.txt"), ("Bash", {"command": STEP_CHECK}),
+        ("finish", {"success": False, "summary": "stopped"})])
+    assert "steps 1, 2 all name" in results[0]
+    assert not any("is verified by" in r for r in results)
+    assert [s["by"] for s in [e for e in events if e["type"] == "plan"][-1]["steps"]] == ["", ""]
 
 
 def test_a_check_only_completes_the_step_being_worked_on(llm, registry, project):

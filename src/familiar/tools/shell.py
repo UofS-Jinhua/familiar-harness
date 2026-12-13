@@ -120,25 +120,6 @@ def _cd_target(target: str, cwd: Path) -> Path | None:
     return (path if path.is_absolute() else cwd / path).resolve()
 
 
-def leaves_workspace(command: str, root: Path) -> str | None:
-    """Return the first ``cd``/``pushd`` target in *command* that leaves *root*, if any."""
-    cwd = root
-    for group in shell_commands(command):
-        tokens = [word.value for word in group]
-        if not tokens or tokens[0] not in ("cd", "pushd"):
-            continue
-        target = tokens[1] if len(tokens) > 1 else "~"
-        if target == "-":
-            continue
-        dest = _cd_target(target, cwd)
-        if dest is None:
-            continue
-        if dest != root and root not in dest.parents:
-            return target
-        cwd = dest
-    return None
-
-
 def _rm_is_risky(command: str) -> bool:
     for group in shell_commands(command):
         tokens = [word.value for word in group]

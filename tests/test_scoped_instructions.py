@@ -8,7 +8,7 @@ from rich.console import Console
 
 from familiar.agent import Agent, ChatSession
 from familiar.agent.checks import CheckLog
-from familiar.agent.prompts import project_instructions, root_instructions
+from familiar.agent.prompts import format_instructions, root_instructions
 from familiar.agent.rules import EXCLUDED_INSTRUCTION_DIRS, RunState, ScopedInstructions, default_rules
 from familiar.audit import collect, summarize
 from familiar.cli.render import TerminalRenderer
@@ -54,7 +54,7 @@ def test_long_root_does_not_starve_short_file(project):
     files = root_instructions(project)
     assert files[0].truncated and not files[1].truncated
     assert files[1].text == short.rstrip() and sum(f.tokens for f in files) <= 4000
-    assert short.rstrip() in project_instructions(project)[1]
+    assert short.rstrip() in format_instructions(root_instructions(project))[1]
 
 
 @pytest.mark.parametrize("count", [2, 4])
@@ -76,12 +76,12 @@ def test_single_root_and_disabled_budget_match_legacy_text(project, monkeypatch,
     if long:
         expected += ("\n\n[Cut here to keep every request small: AGENTS.md goes on from line 201 (of 300). "
                      "Read the rest when the task touches what it may cover.]")
-    assert project_instructions(project) == ("AGENTS.md", expected)
+    assert format_instructions(root_instructions(project)) == ("AGENTS.md", expected)
     monkeypatch.setenv("FAMILIAR_RULES", "off")
-    assert project_instructions(project) == ("AGENTS.md", expected)
+    assert format_instructions(root_instructions(project)) == ("AGENTS.md", expected)
     if long:
         write(project, "CLAUDE.md", "short rule")
-        assert project_instructions(project)[1] == (
+        assert format_instructions(root_instructions(project))[1] == (
             "## From AGENTS.md\n\n" + "\n".join([line] * 200)
             + "\n\n[Cut here to keep every request small: AGENTS.md goes on from line 201 (of 300); "
             "CLAUDE.md (1 lines) is not shown. Read the rest when the task touches what it may cover.]")

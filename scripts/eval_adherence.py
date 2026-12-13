@@ -82,7 +82,7 @@ def all_rule_names() -> set[str]:
     """Every name FAMILIAR_RULES reads: the rules' and the harness behaviours' (``feature("...")`` in the source)."""
     from familiar.agent.rules import default_rules
 
-    names = {rule.name for rule in default_rules()}
+    names = {rule.name for rule in default_rules() if not rule.opt_in}  # naming an opt-in rule turns it on
     for path in (CHECKOUT / "src" / "familiar").rglob("*.py"):
         names.update(re.findall(r'feature\("([a-z-]+)"', path.read_text(encoding="utf-8")))
     return names

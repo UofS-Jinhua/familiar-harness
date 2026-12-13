@@ -232,6 +232,8 @@ class TerminalRenderer:
         elif not e["is_error"] and e["name"] == "RunTests":
             lines = lines[:1]  # the verdict line; the output already streamed
         style = "red" if e["is_error"] else "dim"
+        if not e["is_error"] and e.get("source"):
+            self.console.print(Text(f"  via {e['source']}", style="dim"))
         shown = lines[:PREVIEW_LINES]
         for line in shown:
             self.console.print(Text("  " + line, style=style))

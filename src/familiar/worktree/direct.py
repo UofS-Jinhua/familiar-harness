@@ -391,12 +391,13 @@ def commits_directly(directory: str | Path) -> bool:
     return result.returncode == 0 and result.stdout.strip() == "true"
 
 
-def location(directory: str | Path) -> str:
+def location(directory: str | Path, direct: bool | None = None) -> str:
     """Where a new session in *directory*'s repository works by default: one of ``LOCATIONS``.
 
     "commit" whenever tasks there commit directly; otherwise what the user last chose, "branch" if nothing.
+    *direct*: ``commits_directly(directory)``, when the caller has read it already.
     """
-    if commits_directly(directory):
+    if commits_directly(directory) if direct is None else direct:
         return "commit"
     stored = git.git("config", "--get", LOCATION_KEY, cwd=Path(directory), check=False).stdout.strip()
     return stored if stored in ("branch", "folder") else "branch"

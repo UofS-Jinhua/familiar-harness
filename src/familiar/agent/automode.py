@@ -26,9 +26,10 @@ from familiar.models.types import Cancelled, ModelError
 
 logger = logging.getLogger(__name__)
 
-CHOICES = ("auto", "code", "research", "write")  # Chat is a separate place, never Auto's choice
+# The modes a task can be asked for. Chat is a separate place and Ask the user's own choice: Auto never picks them.
+CHOICES = ("auto", "code", "ask", "research", "write")
 
-DOCUMENTS = frozenset({".pdf", ".docx", ".doc", ".epub"})
+DOCUMENTS = frozenset({".pdf", ".docx", ".doc", ".epub", ".pptx", ".pptm"})
 SOURCES = frozenset({
     ".py", ".ipynb", ".js", ".mjs", ".cjs", ".ts", ".tsx", ".jsx", ".vue", ".svelte", ".html", ".css", ".scss",
     ".java", ".kt", ".scala", ".c", ".h", ".cc", ".cpp", ".hpp", ".cs", ".go", ".rs", ".rb", ".php", ".swift",
@@ -51,7 +52,7 @@ Decide how an agent should run the user's task below. There are three project mo
 - WRITE: creative or literary writing: stories, novels, chapters, poems, scripts, characters, world \
 building, or editing/continuing a manuscript. It writes anywhere in the project and keeps an outline, \
 summary and character table. Literary Markdown is WRITE, not code. A report answering papers is RESEARCH.
-- RESEARCH: the user wants documents (papers as PDF or Word files) read, compared or summarized, or \
+- RESEARCH: the user wants documents (papers or slides as PDF, Word or PowerPoint files) read, compared or summarized, or \
 questions answered from them, with the answer, notes or a report written in prose. In this mode the \
 agent reads each paper through a reader and may write only under notes/ and report/; it cannot \
 change other files.
@@ -85,7 +86,7 @@ class Survey:
         if not (self.documents or self.sources or self.other):
             return "The folder is empty."
         more = "+" if self.truncated else ""
-        parts = [f"{self.documents}{more} PDF or Word documents", f"{self.sources}{more} source code files",
+        parts = [f"{self.documents}{more} PDF, Word or PowerPoint documents", f"{self.sources}{more} source code files",
                  f"{self.other}{more} other files"]
         text = "The folder holds " + ", ".join(parts) + "."
         if self.project:

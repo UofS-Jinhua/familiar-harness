@@ -9,12 +9,14 @@ free, mechanical digest when that is impossible.
 
 import itertools
 import json
+import os
 import re
 from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
 from familiar.agent.checks import CODE_SUFFIXES, CheckLog
+from familiar.tools.search import IGNORED_DIRS
 
 MAX_DIGEST_CHARS = 6000
 MAX_RETAINED_CHARS = 2000
@@ -114,7 +116,25 @@ def note_corrections(text: str, root: Path, compared: dict[str, list[str]]) -> d
         resolved = (root / path).resolve()
         if looks_like_path and resolved.is_relative_to(root.resolve()) and not resolved.exists() and word not in missing:
             missing.append(word)
-    return {"missing_paths": missing, **compared}
+    return {"missing_paths": _nowhere(missing, root), **compared}
+
+
+def _nowhere(paths: list[str], root: Path) -> list[str]:
+    """The *paths* that no file under *root* ends with: notes call ``src/engine/roof.js`` ``roof.js``.
+
+    Measured on the runs of 2026-12-10: of 34 paths seven handoffs were told do not exist, at least 30 did, in
+    a subfolder. A built file counts (``dist/x.html``); what is installed or cached does not.
+    """
+    left = list(paths)
+    skipped = IGNORED_DIRS - {"dist", "build"}
+    for folder, names, files in os.walk(root) if left else ():
+        names[:] = [n for n in names if n not in skipped]
+        here = Path(folder).relative_to(root).as_posix()
+        for name in files:
+            left = [p for p in left if not f"/{here}/{name}".endswith(f"/{p}")]
+        if not left:
+            break
+    return left
 
 
 def render_corrections(found: dict[str, list[str]]) -> str:

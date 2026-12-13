@@ -111,12 +111,14 @@ class Workspace:
         return _resolved(candidate)
 
     def contains(self, path: Path) -> bool:
-        path = _resolved(path)
-        return path == self.root or self.root in path.parents
+        return self._inside(_resolved(path))
+
+    def _inside(self, resolved: Path) -> bool:
+        return resolved == self.root or self.root in resolved.parents
 
     def can_read(self, path: Path) -> bool:
-        path = _resolved(path)
-        return self.contains(path) or any(path.is_relative_to(root) for root in self.read_roots)
+        path = _resolved(path)  # once: on Windows each resolve asks the file system for the final path
+        return self._inside(path) or any(path.is_relative_to(root) for root in self.read_roots)
 
     def readable(self, path: str) -> Path:
         """Check model-selected reads before probing the filesystem, including links."""

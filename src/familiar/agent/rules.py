@@ -31,21 +31,25 @@ from collections import Counter, deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, ClassVar
 
 from familiar.agent.research import MAX_CITATION_FINDINGS, CitationReport
 
 from familiar.agent.checks import (
     CODE_SUFFIXES,
+    PACKAGE_MANAGERS,
     REFUSAL_OUTPUT_CHARS,
     Check,
     CheckLog,
     canonical,
     check_of,
     covers,
+    crashed,
+    failed_over,
     lint_for,
     outcome,
     rerun_report,
+    shared_checks,
 )
 from familiar.agent import escapes
 from familiar.agent.escapes import TaskStart
@@ -97,6 +101,17 @@ from familiar.agent.prompts import (
     STEP_EVIDENCE_RAN,
     STEP_EVIDENCE_REPLACE,
     STEP_EVIDENCE_REFUSED,
+    STEP_DRIVER_ACCEPT,
+    STEP_DRIVER_CHECK,
+    STEP_DRIVER_FAILED,
+    STEP_DRIVER_HOLD,
+    STEP_DRIVER_INVALID,
+    STEP_DRIVER_LATER,
+    STEP_DRIVER_NO_CHECK,
+    STEP_DRIVER_NOT_RUN,
+    STEP_DRIVER_SHARED,
+    STUCK_TEST_HOLD,
+    PLAN_STALE_SHARED,
     instruction_sources,
     truncate_instruction,
 )
@@ -171,6 +186,7 @@ class RunState:
     approver: Approver | None = None
     command_approved: bool = False  # this call only: the merged Bash approval already succeeded
     files_written: list[str] = field(default_factory=list)  # task-level: distinct paths Write / Edit changed
+    created: frozenset[str] = frozenset()  # of those, the ones the task itself made (Continues included)
     steering_pending: bool = False
     wrote_visible_text: bool = False  # some reply of this session has text the user sees (not only thinking)
     implicit: bool = False  # before_finish for a reply that called no tool, not for a finish call
@@ -191,7 +207,8 @@ class RunState:
     steps_before: int = 0  # steps used by earlier runs of this task (review fix passes)
     # H25: the agent runs a step's check for the program and ticks the step when it passes; rules call it as they
     # call ``escalate`` and run nothing themselves. ``(outcome, detail)``: "ticked", "failed" (detail: the command,
-    # its exit code and the end of its output) or "not_run" (detail: why). None when the program does not run them.
+    # its exit code and the end of its output), "open" (not run now, and known not to be done) or "not_run",
+    # "invalid", "shared" (it cannot tell; detail: why). None when the program does not run them.
     run_check: Callable[[Step, str], tuple[str, str]] | None = None
     finishing: bool = False  # this turn already accepted finish: no further reminder or early stop
     escalate: Callable[[int], str | None] | None = None
@@ -199,6 +216,8 @@ class RunState:
     instructions: list[dict] = field(default_factory=list)  # files discovered by this call, for its event
     prose: dict | None = None  # this call's chapter check, for its event
     steers: list[str] = field(default_factory=list)
+    step_driver: bool = False  # the user's step_driver setting (H48)
+    deferred: set[str] = field(default_factory=set)  # the agent's own: scripts it wrote that keep failing (H49)
     memory_corrections: MemoryCorrections = field(default_factory=MemoryCorrections)
     remember: list[MemoryItem] | None = None  # cleaned proposals of an explicit main-agent finish; None: no parameter
     project_root: Path | None = None  # the user's folder (the worktree's original); its .familiar/hooks.yaml (H12)
@@ -214,6 +233,7 @@ class Rule:
     read_only = False  # applies to agents that cannot write
     subagents = True  # applies to sub-agents
     builtin = False  # predates the rules layer: FAMILIAR_RULES=off keeps it
+    opt_in = False  # on only when FAMILIAR_RULES names it (``opted_in``), not under ``all``
     capped = True  # its finish refusals count toward MAX_FINISH_REFUSALS
     text_switch = ""  # -name in FAMILIAR_RULES withholds the reminder from the model while the rule still runs
     # Set by a rule whose turn_end or after_tool speaks rarely: each time is then recorded as a ``reminded``
@@ -241,6 +261,9 @@ class Rule:
 
     def turn_end(self, state: RunState) -> str:
         return ""
+
+    def start_over(self) -> None:
+        """The session this rule ended goes on as a fresh one: what it counted starts again."""
 
     def reminder_detail(self, text: str) -> str:
         return self.reminds.format(said=text.strip().strip("[]").split(". ")[0])
@@ -506,7 +529,7 @@ class ChecksBeforeFinish(Rule):
         # refused over: a failure the original code shares, nor one of a script deleted since (design 2b, 2c).
         ws = state.workspace
         failing = [c for c in state.checks.unresolved() if c.by == "author" and not c.preexisting
-                   and (ws is None or state.checks.gone(c, ws) is None)]
+                   and not state.checks.superseded(c) and (ws is None or state.checks.gone(c, ws) is None)]
         if not success or not failing:
             return None
         lines = []
@@ -859,14 +882,21 @@ class PlanRequired(Rule):
         self._told = False
 
 
+def merged_plan(args: dict[str, Any], plan: Plan | None) -> Plan | None:
+    """The plan a Plan call with *args* would make of *plan*, or ``None`` when the tool will refuse the call."""
+    try:
+        return merge_plan(plan, args.get("steps"), args.get("notes", ""), args.get("update"))
+    except ToolError:
+        return None
+
+
 def newly_completed(args: dict[str, Any], plan: Plan | None) -> list[Step]:
     """The steps a Plan call with *args* would newly complete on *plan* (``merge_plan``), new steps included.
 
     Nothing for arguments the tool will refuse: those belong to its normal error path, not to a rule.
     """
-    try:
-        merged = merge_plan(plan, args.get("steps"), args.get("notes", ""), args.get("update"))
-    except ToolError:
+    merged = merged_plan(args, plan)
+    if merged is None:
         return []
     earlier = {s.id for s in plan.steps if s.status == "completed"} if plan is not None else set()
     return [s for s in merged.steps if s.status == "completed" and s.id not in earlier]
@@ -940,11 +970,45 @@ class StepRework(Rule):
         return REWORK.format(**failed, count=count, limit=self.MAX_REWORK)
 
 
+@dataclass
+class _Streak:
+    """One check's runs that failed in a row, with files changed between them."""
+
+    check: Check
+    same: int = 0  # ...of those, the latest that got no further than an earlier one
+    tries: int = 0
+    seen: list[tuple[bool, frozenset[str]]] = field(default_factory=list)  # (got to its checks, what it failed over)
+
+    def add(self, output: str) -> None:
+        """Count one more failure. It got further when some of what each earlier run failed over is gone, and it
+        does not fail over more than the best of them (one thing mended, three broken, is no progress).
+
+        Runs that got to their checks and runs that crashed before any (``crashed``: a syntax, import or load
+        error) are told apart, whatever runs them (pytest, a JS test runner, a script that prints FAIL lines): a
+        run that got to its checks has got further than one that crashed, a crash after runs that got there is no
+        progress however short it is, and the number of things failed over is compared within one kind only. A
+        run that says nothing (``failed_over`` is empty) is no progress either.
+        """
+        over, reached = failed_over(output), not crashed(output)
+        said = [(kind, old) for kind, old in self.seen if old]
+        alike = [old for kind, old in said if kind == reached]
+        further = (bool(over) and bool(said) and not any(old <= over for _, old in said)
+                   and (reached or not any(kind for kind, _ in said))
+                   and (not alike or len(over) <= max(self.FEW, min(map(len, alike)))))
+        self.same = 1 if further else self.same + 1
+        self.tries += 1
+        self.seen.append((reached, over))
+
+    FEW: ClassVar[int] = 3  # a script that stops at its first failure says one thing, in a line or a few
+
+
 class Stall(Rule):
     """Visible repetition: explain it once, then stop with notes if it recurs soon (H18d).
 
     A command that fails and then passes (compared by ``canonical``) counts as progress, as when a smoke
-    script passes after its service is repaired.
+    script passes after its service is repaired. A check that fails over something else than before has got
+    further (``_Streak``), up to ``TRIES`` times in a row: measured on four stops, in two each run of the task's
+    own test had got past what stopped the run before it.
     """
 
     name = "stall"
@@ -953,11 +1017,13 @@ class Stall(Rule):
     read_only = True
     reminds = "{said}"
     FAILURES, CALLS, QUIET_STEPS, PLAN_STEPS = 3, 3, 15, 25  # initial thresholds
+    TRIES = 6
     AGAIN_STEPS = 10  # initial window after a reminder
 
     def __init__(self) -> None:
         self._calls: deque[tuple[str, str]] = deque(maxlen=self.CALLS)
-        self._checks: dict[str, tuple[Check, int]] = {}
+        self._checks: dict[str, _Streak] = {}
+        self._step = 0
         self._failed_commands: set[str] = set()
         self._signals: list[str] = []
         self._writes = 0
@@ -972,27 +1038,34 @@ class Stall(Rule):
         step = state.steps_before + state.step
         for check in state.checks.latest():
             key = CheckLog.spelled(check)
-            count = 0
-            if key in self._checks:
-                previous, count = self._checks[key]
-                if check is previous:
-                    continue
+            streak = self._checks.get(key)
+            if streak is not None and check is streak.check:
+                continue
             if check.passed:
                 self._passed_at[key] = step
             if check.by == "program" and not check.passed:
                 # The program's own run of the check (H25) is not a failure of the author's: measured on the H25
                 # run, three reruns of a piped `pytest -q` while the model was still writing the tests stopped it.
                 continue
-            if key in self._checks:
-                if check.passed and previous.passed is not True:
-                    self._last_progress = step
-                count = count if previous.passed is False and check.writes > previous.writes else 0
-            elif check.passed:
+            if check.passed and (streak is None or streak.check.passed is not True):
                 self._last_progress = step
-            count = count + 1 if check.passed is False else 0
-            self._checks[key] = check, count
-            if count >= self.FAILURES and not check_only_at_finish():
-                self._signals.append(f"check `{key}` failed {count} consecutive runs with file changes between each run")
+            if (check.passed is False and streak is not None and streak.check.passed is False
+                    and check.writes <= streak.check.writes):
+                streak.check = check  # run again on the same files: nothing new tried, nothing counted or forgotten
+                continue
+            if check.passed is not False or streak is None or streak.check.passed is not False:
+                streak = _Streak(check)  # a pass, or a first failure: what came before does not count
+            self._checks[key], streak.check = streak, check
+            if check.passed is False:
+                streak.add(output)
+            if check_only_at_finish():
+                continue
+            if streak.same >= self.FAILURES:
+                self._signals.append(f"check `{key}` failed {streak.same} consecutive runs with file changes between "
+                                     "each run")
+            elif streak.tries >= self.TRIES:
+                self._signals.append(f"check `{key}` failed {streak.tries} consecutive runs with file changes between "
+                                     "each run, over one thing after another")
         if (call.name == "Bash" and isinstance(command := args.get("command"), str)
                 and check_of(command) is None):
             code = outcome(command, output)
@@ -1005,8 +1078,15 @@ class Stall(Rule):
                     self._last_progress = step
         return ""
 
+    def start_over(self) -> None:
+        self._calls.clear()
+        self._checks.clear()
+        self._signals = []
+        self._reminded = 0
+        self._last_progress = self._current_since = self._step
+
     def turn_end(self, state: RunState) -> str:
-        step = state.steps_before + state.step
+        step = self._step = state.steps_before + state.step
         signals, self._signals = self._signals, []
         for call in state.tool_calls:
             try:
@@ -1058,6 +1138,7 @@ class Stall(Rule):
         # run, the build and the model's own smoke script passed in the window and the task was stopped anyway.
         progressing = again and quiet < self.AGAIN_STEPS
         if (not check_only_at_finish() and current and current.check
+                and current.id not in shared_checks(state.plan.steps, state.workspace.root if state.workspace else None)
                 and " ".join(current.check.split()) not in state.checks.missing
                 and " ".join(current.check.split()) not in state.checks.blocked and not progressing
                 and current.by != "check" and used >= (self.AGAIN_STEPS if again else self.PLAN_STEPS)):
@@ -1074,6 +1155,114 @@ class Stall(Rule):
 
     def reminder_detail(self, text: str) -> str:
         return self._evidence
+
+
+def own_script(command: str, ws: Workspace, created: frozenset[str] | set[str]) -> str:
+    """The script *command* runs that this task wrote itself (*created*), or ``""``.
+
+    Named on the command line (``node tools/smoke.mjs``), or by the ``package.json`` script it runs (``npm run
+    smoke``). A project's own suite run whole (``pytest``, ``npm test``) names no file and is not one.
+    """
+    made = {path.replace("\\", "/") for path in created}
+    texts = [command]
+    for group in shell_commands(command):
+        words = [w.value for w in group if not w.operator]
+        if words and command_name(group) in PACKAGE_MANAGERS:
+            name = next((w for w in words[1:] if w != "run" and not w.startswith("-")), "")
+            try:
+                scripts = json.loads((ws.root / "package.json").read_text(encoding="utf-8")).get("scripts") or {}
+                texts.append(str(scripts.get(name) or ""))
+            except (OSError, ValueError, AttributeError):
+                continue
+    for text in texts:
+        for word in (w for group in shell_commands(text) for w in group if not w.operator):
+            if not word.value.lower().endswith(CODE_SUFFIXES):
+                continue
+            path = project_path(ws, text, word.value)
+            shown = ws.display(path).replace("\\", "/") if path is not None else ""
+            if shown in made:
+                return shown
+    return ""
+
+
+class StuckTest(Rule):
+    """A test the task wrote itself keeps failing while the rest of the plan waits: go on without it (H49).
+
+    Counted per script (``own_script``): runs by the model's own commands that failed, with files written between
+    them; a pass starts over. A run whose outcome a pipe hid counts too, once the program ran it on its own
+    (H25c): the model did run it. At ``AT`` failures, with at least ``WAITING`` other steps of the plan open, the
+    next Write / Edit of a file that exists is refused once: go on with the next step and look at the result
+    itself, which tells whether the code or the test is wrong; or a simpler approach; or the same call again. A
+    new file is let through (the work may already be moving on). Nothing is forgiven: the check stays failed.
+
+    Measured on two palace runs on a local model: one spent 150 steps and three sessions on a smoke test of its
+    own voxel mesher, wrote no building and never opened the page (browser 0/5); the other lost two of its three
+    sessions the same way (3/5). A run that used the library's instanced mesh instead finished (5/5).
+
+    Asking is all it does, and little: continued with it, the model passed over two of three holds. Taking the
+    script away (refusing to run or change it until another step was completed) did worse: the model wrote another
+    test of the same thing, and its notes told the next session how to get round the refusal (500 steps, 3/5).
+    What the model does follow is its own handoff notes, so those are what changes (``Agent._stuck``): a script
+    in ``RunState.deferred``, still failing when a session ends, gets notes for a change of course.
+    """
+
+    name = "stuck-test"
+    subagents = False
+    max_refusals = None  # once at each of AT, per script
+    AT = (3, 6)
+    WAITING = 2
+
+    def applies(self, state: RunState) -> bool:
+        return (super().applies(state) and not check_only_at_finish() and state.guidance != "light"
+                and not state.fix_pass)
+
+    def __init__(self) -> None:
+        self._before: dict[str, Check] = {}  # the log as it was before this call: what the call ran is new in it
+        self._failed: dict[str, tuple[int, int]] = {}  # by script: failures in a row, writes at the latest
+        self._due: dict[str, str] = {}  # by script: the check to hold the next change for
+
+    def before_tool(self, call: ToolCall, args: dict[str, Any], state: RunState) -> str | None:
+        self._before = {CheckLog.spelled(c): c for c in state.checks.latest()}
+        if call.name not in ("Write", "Edit") or not self._due or state.plan is None or state.workspace is None:
+            return None
+        current = state.plan.current()
+        waiting = [s for s in state.plan.open() if current is not None and s.id != current.id]
+        try:
+            there = state.workspace.resolve(str(args.get("file_path") or "")).is_file()
+        except (OSError, ValueError, RuntimeError, ToolError):
+            return None
+        if not there or len(waiting) < self.WAITING:
+            return None
+        script, check = self._due.popitem()
+        self._due.clear()
+        if any(c.passed and c.command == check for c in state.checks.latest()):  # the program ran it since: it passes
+            return None
+        following = next((s for s in waiting if s.id > current.id), waiting[0])
+        return STUCK_TEST_HOLD.format(check=check, count=self._failed[script][0], script=script, id=current.id,
+                                      waiting=len(waiting), next=following.id, step=following.text.rstrip("."))
+
+    def after_tool(self, call: ToolCall, args: dict[str, Any], output: str, is_error: bool, state: RunState) -> str:
+        if call.name not in ("Bash", "RunTests") or state.workspace is None:
+            return ""
+        for check in state.checks.latest():
+            if check.passed is None or self._before.get(CheckLog.spelled(check)) is check:
+                continue
+            script = own_script(check.command, state.workspace, state.created)
+            if not script:
+                continue
+            if check.passed:
+                self._failed.pop(script, None)
+                self._due.pop(script, None)
+                state.deferred.discard(script)
+                continue
+            count, writes = self._failed.get(script, (0, -1))
+            if state.checks.writes == writes:  # the same files: nothing new was tried
+                continue
+            self._failed[script] = count + 1, state.checks.writes
+            if count + 1 in self.AT:
+                self._due[script] = check.command
+                state.deferred.add(script)
+        return ""
 
 
 class StepEvidence(Rule):
@@ -1095,7 +1284,16 @@ class StepEvidence(Rule):
         completed = newly_completed(args, state.plan)
         if not completed:
             return None
-        unproven = [s for s in completed if s.id not in self._steps and s.check
+        # A check another step names too proves neither (H48): such a step is taken on the model's word, as one
+        # without a check.
+        merged = merged_plan(args, state.plan)
+        shared = shared_checks(merged.steps if merged else [], state.workspace.root)
+        # Nor does it ask for a script the task was told to leave for now (H49). Measured: a model that went on to the
+        # next step, as asked, was told here to fix that script first, and went back to it.
+        def left(command: str) -> bool:
+            return bool(state.deferred) and own_script(command, state.workspace, state.created) in state.deferred
+
+        unproven = [s for s in completed if s.id not in self._steps and s.check and s.id not in shared and not left(s.check)
                     and state.checks.proven(s.check, state.workspace.root) is None] if feature("plan-checks") else []
         ran: dict[int, str] = {}
         if unproven and state.run_check is not None:  # H25b: the program runs them first; what passes is ticked
@@ -1110,7 +1308,8 @@ class StepEvidence(Rule):
                                     else STEP_EVIDENCE_MISSING.format(id=step.id) if command in state.checks.missing
                                     else STEP_EVIDENCE_NOT_RUN.format(detail=detail) if detail else "")
             unproven = [s for s in unproven if s.id in ran]
-        failing = [c.command for c in state.checks.unresolved() if c.command not in self._commands]
+        failing = [c.command for c in state.checks.unresolved()
+                   if c.command not in self._commands and not left(c.command) and not state.checks.superseded(c)]
         if not unproven and not failing:
             return None
         self._steps.update(s.id for s in unproven)
@@ -1144,7 +1343,8 @@ class PlanStale(Rule):
     AFTER = {"strict": 4, "standard": 8}
 
     def applies(self, state: RunState) -> bool:
-        return super().applies(state) and not check_only_at_finish()
+        # Where the step driver (H48) applies, it takes over both the reminder and its run of the check.
+        return super().applies(state) and not check_only_at_finish() and not StepDriver().applies(state)
 
     def __init__(self) -> None:
         self._told_at = 0  # the step of the latest reminder, in the current run
@@ -1161,7 +1361,10 @@ class PlanStale(Rule):
             return ""
         self._told_at = state.step
         ran = ""
-        if current.check and state.run_check is not None:  # H25a: the program runs the check before reminding
+        shared = shared_checks(state.plan.steps, state.workspace.root if state.workspace else None).get(current.id)
+        if shared:  # its check cannot mark it (H48): say so instead of asking for a run that changes nothing
+            ran = PLAN_STALE_SHARED.format(ids=", ".join(str(n) for n in shared if n != current.id))
+        elif current.check and state.run_check is not None:  # H25a: the program runs the check before reminding
             outcome, detail = state.run_check(current, "plan-stale")
             if outcome == "ticked":
                 return ""  # the agent says so itself; nothing to remind of
@@ -1173,9 +1376,87 @@ class PlanStale(Rule):
                 ran = PLAN_STALE_BLOCKED.format(why=state.checks.blocked[command], id=current.id)
         files = state.written_since_plan
         more = f" and {len(files) - PLAN_STALE_FILES} more" if len(files) > PLAN_STALE_FILES else ""
-        check = PLAN_STALE_CHECK.format(check=current.check) + ran if current.check else ""
+        check = (f" Its check is `{current.check}`." + ran if shared
+                 else PLAN_STALE_CHECK.format(check=current.check) + ran if current.check else "")
         return PLAN_STALE.format(steps=waited, files=", ".join(files[:PLAN_STALE_FILES]) + more, id=current.id,
                                  step=current.text.rstrip(".") + ".", check=check)
+
+
+class StepDriver(Rule):
+    """The plan moves one step at a time: before a write, settle a step the work has left behind (H48).
+
+    Opt-in: the ``step_driver`` setting, or ``FAMILIAR_RULES=all,step-driver`` (``step_driver_on``). Due as
+    ``plan-stale`` is (files written, the plan unmoved for ``PlanStale.AFTER`` steps), and replaces it: at the
+    next Write / Edit the program first runs the current step's check (H25). A pass ticks the step and the write
+    goes through. A failure means the step is not done and the write is work on it: it goes through too, unless a
+    later step's check already passes (the work did move on). Otherwise nothing the program runs can tell, and the
+    write is refused, ``HOLDS`` times per step, with the step in full and three ways on: mark it, reorder the
+    plan, or send the same call again. The driver ticks nothing itself and changes no other gate: completion is
+    still judged by the agent (``_judge_claim``), only for the current step.
+    Measured on a palace run (docs/harness-plan-appendix.md H48): 15 stale-plan reminders went unanswered; the
+    plan moved only when a call was refused.
+    """
+
+    name = "step-driver"
+    opt_in = True
+    subagents = False
+    max_refusals = None  # HOLDS per step, counted here
+    # Measured on the H48 runs: held once, a step whose check was a description ("each building appears in
+    # screenshot") stayed current for 110 steps while the work went on, until stall stopped the task twice.
+    # A failing check used to hold the write as well: 15 of the next run's 17 holds stopped a model at work on the
+    # very step it was asked to settle.
+    HOLDS = 2
+
+    def applies(self, state: RunState) -> bool:
+        return (super().applies(state) and step_driver_on(state.step_driver) and not check_only_at_finish()
+                and state.guidance != "light" and not state.fix_pass)
+
+    def __init__(self) -> None:
+        self._due_at = 0  # the step of the latest due point, in the current run
+        self._held: Counter[int] = Counter()  # writes refused, by step, for the task
+
+    def before_tool(self, call: ToolCall, args: dict[str, Any], state: RunState) -> str | None:
+        after = PlanStale.AFTER.get(state.guidance)
+        current = state.plan.current() if state.plan is not None else None
+        if call.name not in ("Write", "Edit") or after is None or current is None or not state.written_since_plan:
+            return None
+        if state.step < self._due_at:  # a new run counts its steps from 1 again
+            self._due_at = 0
+        waited = state.step - max(state.plan_step, self._due_at)
+        if waited < after:
+            return None
+        self._due_at = state.step
+        ran = ""
+        root = state.workspace.root if state.workspace is not None else None
+        later = [s.id for s in state.plan.open() if s.id > current.id and s.check and root is not None
+                 and state.checks.proven(s.check, root) is not None]
+        shared = shared_checks(state.plan.steps, root).get(current.id)
+        if shared:  # a pass would not complete it (H48)
+            ran = STEP_DRIVER_SHARED.format(ids=", ".join(str(n) for n in shared if n != current.id))
+        elif current.check and state.run_check is not None:
+            outcome, detail = state.run_check(current, self.name)
+            if outcome == "ticked":
+                return None  # the agent says so after the result
+            command = " ".join(current.check.split())
+            runs = command not in state.checks.missing and command not in state.checks.blocked
+            if outcome in ("failed", "open") and runs and not later:
+                return None  # not done yet: this write is work on it
+            ran = (STEP_DRIVER_FAILED.format(detail=detail) if outcome == "failed"
+                   else STEP_DRIVER_INVALID.format(detail=detail, id=current.id) if outcome == "invalid"
+                   else STEP_DRIVER_INVALID.format(detail="it is no command found here", id=current.id)
+                   if command in state.checks.missing
+                   else STEP_DRIVER_NOT_RUN.format(detail=detail) if detail else "")
+        if self._held[current.id] >= self.HOLDS:
+            return None
+        self._held[current.id] += 1
+        files = state.written_since_plan
+        more = f" and {len(files) - PLAN_STALE_FILES} more" if len(files) > PLAN_STALE_FILES else ""
+        return STEP_DRIVER_HOLD.format(
+            id=current.id, total=len(state.plan.steps), steps=waited,
+            files=", ".join(files[:PLAN_STALE_FILES]) + more, step=current.text.rstrip(".") + ".",
+            accept=STEP_DRIVER_ACCEPT.format(accept=current.accept.rstrip(".")) if current.accept else "",
+            check=STEP_DRIVER_CHECK.format(check=current.check, ran=ran) if current.check else STEP_DRIVER_NO_CHECK,
+            later=STEP_DRIVER_LATER.format(ids=", ".join(map(str, later))) if later else "")
 
 
 class PlanOpen(Rule):
@@ -1378,6 +1659,7 @@ def default_rules() -> list[Rule]:
     see a call the built-in ones let through."""
     return [SteeringBeforeFinish(), PointerFinish(), ChecksBeforeFinish(), StaleChecks(), StepReserve(),
             FileTools(), EditDiagnostics(), LintBeforeFinish(), EscapeHatches(), PageChecks(), PlanRequired(), PlanStale(),
+            StepDriver(), StuckTest(),
             PlanOpen(), Citations(), MemoryFromCorrections(), StepRework(), StepEvidence(), Stall(), ScopedInstructions(),
             ChapterSummary(), ProseCheck(), ChapterCards(), UserHooks(), TaintedEgress()]
 
@@ -1414,6 +1696,15 @@ def opted_in(name: str, setting: str | None = None) -> bool:
     """Only an explicit ``name`` (not negated by ``-name``) counts, for opt-in comparison modes."""
     _, named, excluded_names, _ = _parsed(setting)
     return name in named and name not in excluded_names
+
+
+def step_driver_on(wanted: bool) -> bool:
+    """Whether the step driver (H48) runs: *wanted* is the user's setting, off unless they turn it on.
+
+    ``FAMILIAR_RULES`` has the last word, for controlled comparisons: naming ``step-driver`` turns it on, and
+    ``-step-driver``, ``off`` or a list without it keeps it off whatever the setting says.
+    """
+    return opted_in(StepDriver.name) or (wanted and feature(StepDriver.name))
 
 
 def check_only_at_finish(setting: str | None = None) -> bool:
@@ -1460,6 +1751,13 @@ class Rules:
         self._finish_refusals = 0
         self.ending = ""
         self.end_reason = ""
+
+    def start_over(self) -> None:
+        """The session a rule asked to end goes on as a fresh one (``Rule.start_over``)."""
+        for rule in self.rules:
+            if rule.end_reason == self.end_reason:
+                rule.start_over()
+        self.ending = self.end_reason = ""
 
     def submitted(self, steps: list[int], state: RunState) -> None:
         """A handoff's ``PLAN:`` line called *steps* done: submitted for acceptance, as by a Plan call (H3d)."""

@@ -47,6 +47,7 @@ export interface ToolItem {
   previews?: string[]; // images the tool returned (a ViewPage screenshot), as data: URLs
   files?: string[]; // pictures the tool saved for the user (a Chart, a GenerateImage), relative to root
   caption?: string;
+  source?: string; // which external service answered the call (e.g. "DuckDuckGo", "Exa", "direct")
   root?: string; // the folder the task worked in
   chat?: boolean; // a call of a Chat task: what it wrote is a piece to read, an SVG it wrote is a picture
   plan?: PlanState; // a Plan call, as the agent recorded it
@@ -200,6 +201,7 @@ export function buildTimeline(events: AgentEvent[]): Item[] {
         tool.done = true;
         tool.elapsed = e.elapsed;
         tool.previews = Array.isArray(e.previews) ? e.previews : undefined;
+        tool.source = typeof e.source === "string" ? e.source : undefined;
         if (Array.isArray(e.files)) {
           tool.files = e.files;
           tool.caption = typeof e.caption === "string" ? e.caption : undefined;

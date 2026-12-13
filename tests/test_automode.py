@@ -39,7 +39,7 @@ def test_a_task_about_papers_runs_in_research_mode(llm, registry, project, tmp_p
     prompt = asked["messages"][0]["content"]
     assert len(asked["messages"]) == 1 and "tools" not in asked
     assert "Compare what the two papers say about cost" in prompt
-    assert "2 PDF or Word documents, 0 source code files" in prompt and "papers/routing.pdf" in prompt
+    assert "2 PDF, Word or PowerPoint documents, 0 source code files" in prompt and "papers/routing.pdf" in prompt
     assert asked["reasoning_effort"] == "none" and asked["max_tokens"] == 16
     # The task itself: research's prompt and tools from the first request on.
     assert "research mode" in working["messages"][0]["content"]

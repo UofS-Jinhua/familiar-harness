@@ -185,4 +185,4 @@ def monitor(store: Store, work_dir: str = "", local_models: set[str] | None = No
     usage = {"period": period, "scope": "all" if scope == "all" else "project", "since": since,
              **usage_stats(chosen, since, now, period == "today", is_local)}
     return {"work_dir": work_dir, "models": summarize(project, is_local), "steps": len(project), "spend": spend,
-            "all_models": summarize([e for _, _, e in rows], is_local), "usage": usage}
+            "usage": usage}

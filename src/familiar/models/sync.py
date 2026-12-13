@@ -12,7 +12,12 @@ request, and the handful of models the user picked is the point.
 import time
 from dataclasses import dataclass, field, replace
 
-from familiar.models.discovery import DiscoveredModel, discover, loaded_models
+from familiar.models.discovery import (
+    DiscoveredModel,
+    discover,
+    forget_loaded,
+    loaded_models,
+)
 from familiar.models.presets import chat_models, spec_from_discovery
 from familiar.models.registry import ModelSpec, Provider, Registry
 
@@ -45,8 +50,13 @@ class SyncResult:
 
 
 def forget_sync() -> None:
-    """Drop the per-provider cooldown (tests, and after the user edits a provider)."""
+    """Drop the per-provider cooldown and discovery's caches (tests, and after the user edits a provider).
+
+    Without the second, a provider whose address just changed could still answer from the loaded-model cache
+    (10 s) or be refused as "not reachable a moment ago" (15 s).
+    """
     _last.clear()
+    forget_loaded()
 
 
 def _role_models(registry: Registry) -> set[str]:

@@ -12,7 +12,8 @@ from starlette.testclient import TestClient
 
 from familiar.agent import ChatSession
 from familiar.agent.loop import Agent
-from familiar.agent.prompts import MAX_INSTRUCTION_TOKENS, build_system_prompt, estimate_tokens, project_instructions
+from familiar.agent.prompts import (MAX_INSTRUCTION_TOKENS, build_system_prompt, estimate_tokens, format_instructions,
+                                    root_instructions)
 from familiar.agent.research import notes_index, notes_path, save_notes
 from familiar.memory import (
     MAX_MEMORY_CHARS, REPLACE_WARNING, STALE_WARNING, add_memory, change_memory, clean_proposals, memory_block, memory_path,
@@ -632,17 +633,17 @@ def test_api_undo_edit_and_keep_are_scoped_and_preserve_events(project, store):
 
 
 def test_instruction_files_left_by_other_agents_are_all_read(project):
-    assert project_instructions(project) is None
+    assert format_instructions(root_instructions(project)) is None
     (project / "AGENTS.md").write_text("# Codex notes\nUse uv run pytest.\n", encoding="utf-8")
-    assert project_instructions(project) == ("AGENTS.md", "# Codex notes\nUse uv run pytest.")
+    assert format_instructions(root_instructions(project)) == ("AGENTS.md", "# Codex notes\nUse uv run pytest.")
     (project / "CLAUDE.md").write_text("See AGENTS.md for everything.\n", encoding="utf-8")
-    assert project_instructions(project)[0] == "AGENTS.md"  # a file that only points to another adds nothing
+    assert format_instructions(root_instructions(project))[0] == "AGENTS.md"  # a file that only points to another adds nothing
     (project / "CLAUDE.md").write_text("# Claude notes\n" + "Never touch the migrations folder.\n" * 8, encoding="utf-8")
-    names, text = project_instructions(project)
+    names, text = format_instructions(root_instructions(project))
     assert names == "AGENTS.md, CLAUDE.md"
     assert "## From AGENTS.md" in text and "uv run pytest" in text and "migrations" in text
     (project / "CLAUDE.md").write_text((project / "AGENTS.md").read_text(encoding="utf-8"), encoding="utf-8")
-    assert project_instructions(project)[0] == "AGENTS.md"  # a copy is read once
+    assert format_instructions(root_instructions(project))[0] == "AGENTS.md"  # a copy is read once
     assert 'source="AGENTS.md"' in build_system_prompt(project, None, None)
 
 
@@ -650,13 +651,13 @@ def test_instructions_are_cut_by_tokens_and_say_where_the_rest_is(project):
     # English well past the old 8,000 characters still fits 4,000 tokens whole.
     english = "\n".join(f"- Rule {n}: run the formatter before every commit." for n in range(250))
     (project / "AGENTS.md").write_text(english, encoding="utf-8")
-    assert len(english) > 12_000 and project_instructions(project)[1] == english
+    assert len(english) > 12_000 and format_instructions(root_instructions(project))[1] == english
 
     # Chinese costs about a token a character: the cut comes at a line, and says where to read on.
     chinese = "\n".join(f"第{n}条：提交之前先运行格式化工具，并检查所有的测试都能通过。" for n in range(400))
     (project / "AGENTS.md").write_text(chinese, encoding="utf-8")
     (project / "CLAUDE.md").write_text("# Claude notes\n" + "Never touch the migrations folder.\n" * 10, encoding="utf-8")
-    names, text = project_instructions(project)
+    names, text = format_instructions(root_instructions(project))
     shown = [line for line in text.splitlines() if line.startswith("第")]
     first_missing = len(shown) + 1
     assert names == "AGENTS.md, CLAUDE.md" and 100 < len(shown) < 400

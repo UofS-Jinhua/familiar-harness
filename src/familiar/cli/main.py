@@ -54,9 +54,18 @@ from familiar.skills import (
     user_skills_dir,
 )
 from familiar.store import Store
-from familiar.tools.base import ToolError
-from familiar.tools.web import BACKENDS, WebSettings, format_results, make_web_tools, web_path
-from familiar.tools.web import search as web_search
+from familiar.tools.base import ToolError, ToolOutput
+from familiar.tools.web import (
+    BACKENDS,
+    MAX_RESULTS,
+    SEARCH_ENGINES,
+    SearchProvider,
+    WebSettings,
+    format_results,
+    make_web_tools,
+    search_chain,
+    web_path,
+)
 from familiar.worktree import ChatWorktree, git
 from familiar.worktree import manager as wm
 from familiar.worktree.commit_message import fallback_subject, merge_message_for
@@ -335,6 +344,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         memory_to_cloud=store.settings().get("memory_to_cloud") is not False,
         chat_history_search=store.settings().get("chat_history_search") is True,
         plan_approval=store.settings().get("plan_approval") is True,  # asked only with a terminal to answer in
+        step_driver=store.settings().get("step_driver") is True,  # H48
         chapter_sessions=chapter_sessions_setting(store.settings().get("chapter_sessions")),
         extension_approver=console_input.confirm if console_input is not None else None,
     )
@@ -698,25 +708,69 @@ def cmd_web_show(args: argparse.Namespace) -> int:
     if not settings.enabled:
         console.print(f"web tools: [bold]off[/] ({web_path()})")
         return 0
-    line = f"web tools: on · search: [bold]{settings.search}[/]"
-    if settings.endpoint():
-        line += f" at {settings.endpoint()}"
-    if settings.key_env:
-        line += f" · key {settings.key_env}: " + ("stored" if get_secret(settings.key_env) else "[red]missing[/]")
-    console.print(line)
+    chain = settings.chain()
+    if not chain:
+        console.print("web tools: on · search: [bold]off[/] (WebFetch only)")
+        return 0
+    parts = []
+    for n, p in enumerate(chain, 1):
+        desc = f"{n}. [bold]{p.backend}[/]"
+        if p.url:
+            desc += f" at {p.url}"
+        if p.ask:
+            desc += " [yellow][ask][/]"
+        if p.key_env:
+            desc += f" (key {p.key_env}: " + ("stored" if get_secret(p.key_env) else "[red]missing[/]") + ")"
+        parts.append(desc)
+    console.print("web tools: on · " + " → ".join(parts))
+    console.print(f"results: default {settings.default_results} · fallback below {settings.fallback_min_results}")
     return 0
 
 
 def cmd_web_set(args: argparse.Namespace) -> int:
     settings = WebSettings.load()
+    chain = list(settings.chain())
     if args.search is not None:
-        settings.search = args.search
-    if args.url is not None:
-        settings.url = args.url.strip()
-    if args.key_env is not None:
-        settings.api_key_env = args.key_env.strip()
+        if args.search == "off":
+            chain = []
+        else:
+            existing = next((p for p in chain if p.backend == args.search), None)
+            rest = [p for p in chain if p.backend != args.search]
+            primary = existing or SearchProvider(args.search, ask=False)
+            chain = [primary, *rest]
+    if args.url is not None and chain:
+        chain[0].url = args.url.strip()
+    if args.key_env is not None and chain:
+        chain[0].api_key_env = args.key_env.strip()
+    if args.fallback is not None:
+        raw = [item.strip() for item in args.fallback.split(",") if item.strip()]
+        by_name = {p.backend: p for p in chain}
+        primary = chain[0] if chain else None
+        new_chain = [primary] if primary else []
+        for name in raw:
+            if name not in SEARCH_ENGINES:
+                console.print(f"[red]unknown fallback {name!r}; expected one of {', '.join(SEARCH_ENGINES)}[/]")
+                return 1
+            if any(p.backend == name for p in new_chain):
+                continue
+            prev = by_name.get(name)
+            new_chain.append(prev or SearchProvider(name, ask=(name == "deepseek")))
+        chain = new_chain
+    if args.ask is not None:
+        ask_set = {item.strip() for item in args.ask.split(",") if item.strip()}
+        unknown = ask_set - set(SEARCH_ENGINES)
+        if unknown:
+            console.print(f"[red]unknown backend in --ask: {', '.join(sorted(unknown))}[/]")
+            return 1
+        for p in chain:
+            p.ask = p.backend in ask_set
+    if args.default_results is not None:
+        settings.default_results = args.default_results
+    if args.fallback_min is not None:
+        settings.fallback_min_results = args.fallback_min
     if args.enabled is not None:
         settings.enabled = args.enabled
+    settings.providers = chain
     try:
         settings.save()
     except ValueError as e:
@@ -728,7 +782,10 @@ def cmd_web_set(args: argparse.Namespace) -> int:
 def cmd_web_search(args: argparse.Namespace) -> int:
     query = " ".join(args.query)
     try:
-        console.print(format_results(query, web_search(WebSettings.load(), query)), markup=False, highlight=False)
+        results, note, source = search_chain(WebSettings.load(), query)
+        if source:
+            console.print(f"[dim]via {source}[/]")
+        console.print(format_results(query, results, note), markup=False, highlight=False)
     except ToolError as e:
         console.print(f"[red]{e}[/]")
         return 1
@@ -781,9 +838,17 @@ def cmd_ps(args: argparse.Namespace) -> int:
 
 
 def cmd_web_fetch(args: argparse.Namespace) -> int:
-    tool = next((t for t in make_web_tools(WebSettings(search="off")) if t.name == "WebFetch"))
+    tool = next((t for t in make_web_tools(WebSettings.load()) if t.name == "WebFetch"), None)
+    if tool is None:
+        tool = next((t for t in make_web_tools(WebSettings(search="off")) if t.name == "WebFetch"))
     try:
-        console.print(tool.call({"url": args.url, "start": args.start}), markup=False, highlight=False)
+        out = tool.call({"url": args.url, "start": args.start})
+        if isinstance(out, ToolOutput):
+            if out.source:
+                console.print(f"[dim]via {out.source}[/]")
+            console.print(out.text, markup=False, highlight=False)
+        else:
+            console.print(out, markup=False, highlight=False)
     except ToolError as e:
         console.print(f"[red]{e}[/]")
         return 1
@@ -1128,7 +1193,8 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--no-subtasks", action="store_true",
                      help="do not offer the Task tool (no sub-agents)")
     run.add_argument("--mode", choices=(*CHOICES, "chat"), default="code",
-                     help="code (default); research: readers read each paper for the question, notes go to notes/, "
+                     help="code (default); ask: answer about the project with read-only tools, changing nothing; "
+                          "research: readers read each paper for the question, notes go to notes/, "
                           "and the answer cites [file, page N]; write: project outlines, chapters and continuity; "
                           "auto: the model picks code, research or write before the task; "
                           "chat: talk, writing, charts and pictures, in the chat's own folder, without a project")
@@ -1189,9 +1255,13 @@ def build_parser() -> argparse.ArgumentParser:
     wsub = web.add_subparsers(dest="web_command", required=True)
     wsub.add_parser("show", help="print the web settings").set_defaults(func=cmd_web_show)
     wset = wsub.add_parser("set", help="change the web settings (keys go in with `fam secret set`)")
-    wset.add_argument("--search", choices=BACKENDS, help="where WebSearch gets results")
+    wset.add_argument("--search", choices=BACKENDS, help="primary search service (or off to disable WebSearch)")
+    wset.add_argument("--fallback", help="comma-separated fallback search services in order (empty string to clear)")
+    wset.add_argument("--ask", help="comma-separated services that ask once per task before use (empty string to clear)")
+    wset.add_argument("--default-results", type=int, help=f"default WebSearch results per query (1-{MAX_RESULTS})")
+    wset.add_argument("--fallback-min", type=int, help=f"fall back when fewer than this many results (0-{MAX_RESULTS}; 0 = errors only)")
     wset.add_argument("--url", help="SearXNG's address (or another address for the same API)")
-    wset.add_argument("--key-env", help="the secrets.env name of the search key (default BRAVE_API_KEY / TAVILY_API_KEY)")
+    wset.add_argument("--key-env", help="the secrets.env name of the search key (default BRAVE_API_KEY / TAVILY_API_KEY / EXA_API_KEY / DEEPSEEK_API_KEY)")
     wset.add_argument("--enable", dest="enabled", action="store_true", default=None, help="give the agent the web tools")
     wset.add_argument("--disable", dest="enabled", action="store_false", help="no web tools (no internet here)")
     wset.set_defaults(func=cmd_web_set)

@@ -195,12 +195,12 @@ export interface AttachmentInfo {
   id: string;
   name: string;
   mime: string;
-  kind: "image" | "pdf" | "docx" | "text" | "file";
+  kind: "image" | "pdf" | "docx" | "xlsx" | "pptx" | "text" | "file";
   size: number;
-  pages: number;
+  pages: number; // pages of a PDF, sheets of a workbook, slides of a deck
   chars: number;
   lines: number;
-  images?: number; // pictures in a Word document
+  images?: number; // pictures in a Word document or PowerPoint deck
   path?: string; // where the agent finds it, in events
 }
 
@@ -520,7 +520,7 @@ export const api = {
     request<{ changed: boolean; item: MemoryItem }>("PUT", "/memory", undefined, { chat_id: chatId, task_id: taskId, item, text, ...changes }),
   web: () => request<WebView>("GET", "/web"),
   putWeb: (body: Record<string, unknown>) => request<WebView>("PUT", "/web", undefined, body),
-  tryWebSearch: (query: string) => request<{ results: { title: string; url: string; snippet: string }[] }>(
+  tryWebSearch: (query: string) => request<{ results: { title: string; url: string; snippet: string }[]; note?: string; source?: string }>(
     "POST", "/web/search", undefined, { query }),
   /** With probe, also whether a ComfyUI machine answers now (two seconds at most). */
   images: (probe = false) => request<ImageServiceView>("GET", "/images", probe ? { probe: "true" } : undefined),
@@ -579,7 +579,6 @@ export const api = {
   treeChanges: (source: FileSource) => request<ChangedFiles>("GET", "/tree/changes",
     source.chatId ? { chat_id: source.chatId } : { work_dir: source.workDir }),
   file: (source: FileSource, path: string) => request<FileContent>("GET", "/file", sourceQuery(source, path)),
-  chats: (workDir: string) => request<ChatRecord[]>("GET", "/chats", { work_dir: workDir }),
   projects: () => request<ProjectsView>("GET", "/projects"),
   subtasks: (chatId: string) => request<SubtaskSummary[]>("GET", `/chats/${chatId}/subtasks`),
   /** A sub-agent's run in a chat, with its stored events. */
@@ -750,7 +749,6 @@ export interface MonitorView {
   work_dir: string;
   steps: number;
   models: ModelMonitor[];
-  all_models: ModelMonitor[];
   spend: { project: number; today: number; last_30_days: number; all: number };
   usage: UsageStats;
 }
@@ -845,6 +843,15 @@ export interface ImageServiceView {
   unreachable?: string;
 }
 
+export interface WebProviderView {
+  backend: string;
+  ask: boolean;
+  url: string;
+  api_key_env: string;
+  key_env: string;
+  has_key: boolean;
+}
+
 export interface WebView {
   enabled: boolean;
   search: string;
@@ -853,8 +860,15 @@ export interface WebView {
   key_env: string;
   has_key: boolean;
   backends: string[];
-  fallback: string; // "" or "deepseek": searched and fetched there when the service above lets the model down
-  fallback_has_key: boolean; // DEEPSEEK_API_KEY is stored
+  engines: string[];
+  fetch_backends: string[];
+  providers: WebProviderView[];
+  default_results: number;
+  fallback_min_results: number;
+  max_results: number;
+  stored_keys: Record<string, boolean>;
+  fallback: string;
+  fallback_has_key: boolean;
 }
 
 export interface SkillList {

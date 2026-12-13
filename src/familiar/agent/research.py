@@ -29,9 +29,10 @@ from zipfile import BadZipFile
 from pypdfium2 import PdfDocument, PdfiumError
 
 from familiar.agent.subtask import MIN_SUBTASK_CONTEXT, NO_ROOM, SUBAGENT_ROLE
-from familiar.attachments import extract_pdf
+from familiar.attachments import PPTX_SUFFIXES, extract_pdf
 from familiar.config import home_dir
 from familiar.docxtext import extract as extract_docx
+from familiar.pptxtext import extract as extract_pptx
 from familiar.models.registry import Registry
 from familiar.tools.base import Tool, ToolError
 from familiar.tools.workspace import Workspace
@@ -50,19 +51,21 @@ READER_REPLY = 16_384  # the reply that writes the notes: thinking (13.7K at mos
 MIN_PART_TOKENS = 3_000
 MAX_RETURNED_CHARS = 16_000  # notes beyond this stay in the file; the caller reads them there
 
-PAGE_MARKER = re.compile(r"^--- page (\d+) ---.*$", re.MULTILINE)
+# A PDF page, or a slide of a deck (pptxtext marks hidden slides): both are "pages" here.
+PAGE_MARKER = re.compile(r"^--- (?:page|slide) (\d+)(?: \(hidden\))? ---.*$", re.MULTILINE)
 
 DOCUMENT_LIST_READING = """\
 - The documents in the working directory are listed at the start of the task, with their titles \
 and page counts. When a title is not enough to decide whether a document is relevant, read its \
 abstract (Read its first 40 lines). Use Glob only for other files."""
 GLOB_READING = """\
-- Find the documents with Glob (for example **/*.pdf and **/*.docx). To decide which are relevant, \
+- Find the documents with Glob (for example **/*.pdf, **/*.docx and **/*.pptx). To decide which are relevant, \
 Read only their first 40 lines (title and abstract)."""
 
 RESEARCH_SYSTEM = """\
 You are Familiar in research mode, a careful research assistant. You answer the user's questions \
-from the documents in the working directory -- papers as PDF or Word files -- and write notes and \
+from the documents in the working directory -- papers and slides as PDF, Word or PowerPoint files -- \
+and write notes and \
 reports when asked. Every claim you make comes from a source you cite, and you check what you are \
 unsure of.
 
@@ -114,13 +117,16 @@ document itself, so they must be accurate and self-contained. You cannot ask the
 
 <rules>
 - The text was extracted from the document. A line `--- page N ---` starts page N; it lists the \
-figures and tables whose captions are on that page.
+figures and tables whose captions are on that page. In a PowerPoint deck a line `--- slide N ---` \
+starts slide N, its speaker notes follow `[notes]`, and its pictures are marked [image N: …].
 - Cite every item as [<file name>, page N], with the page whose marker comes before the text it is \
-taken from. Add the figure, table or section when there is one: [paper.pdf, page 7, Table 2].
+taken from. Add the figure, table or section when there is one: [paper.pdf, page 7, Table 2]. Cite a \
+slide as [deck.pptx, slide N].
 - Copy numbers exactly as printed, with their unit and setting (dataset, model, baseline, metric).
 - Quotes are short (at most 25 words), in double quotes, copied character for character.
 - When the question needs a figure or a table that the text only mentions, look at it: \
-Read(file_path, page_number=N) shows page N as an image. Do not look at pages you do not need.
+Read(file_path, page_number=N) shows page N as an image (in a Word document or a deck: its image N). \
+Do not look at pages you do not need.
 - Report what the document says, not what you know from elsewhere. Mark what the authors only claim \
 or speculate. If the document does not address part of the question, say so.
 - Write the notes in English unless the question is in another language.
@@ -259,12 +265,14 @@ def page_range(text: str, spec: str) -> tuple[int, int]:
 
 BRACKET = re.compile(r"\[([^\[\]\n]{1,240})\]")
 # "page 6", "p. 6", "pages 7-8", "pp. 1, 7–8", wherever they stand in the bracket ("[Table 4, page 6]").
-PAGE_REF = re.compile(r"\b(?:pages?|pp?\.)\s*(\d+(?:\s*[-–—]\s*\d+)?(?:\s*(?:,|and|&)\s*\d+(?:\s*[-–—]\s*\d+)?)*)",
+PAGE_REF = re.compile(r"\b(?:pages?|slides?|pp?\.)\s*(\d+(?:\s*[-–—]\s*\d+)?(?:\s*(?:,|and|&)\s*\d+(?:\s*[-–—]\s*\d+)?)*)",
                       re.IGNORECASE)
-CHINESE_PAGE_REF = re.compile(r"第\s*(\d+(?:\s*[-–—]\s*\d+)?)\s*页")
+CHINESE_PAGE_REF = re.compile(r"第\s*(\d+(?:\s*[-–—]\s*\d+)?)\s*[页张]")
 COMPACT_PAGE_REF = re.compile(r"(?<![\w./-])pp?(\d+(?:\s*[-–—]\s*\d+)?)(?![\w./-])", re.IGNORECASE)
-FILE_NAME = re.compile(r"[^\[\],;，；]*?\.(?:pdf|docx|txt|md)\b", re.IGNORECASE)
-TABLE_FILE_NAME = re.compile(r"\(([^()\n]+\.(?:pdf|docx|txt|md))\)|`([^`\n]+\.(?:pdf|docx|txt|md))`", re.IGNORECASE)
+FILE_NAME = re.compile(r"[^\[\],;，；]*?\.(?:pdf|docx|pptx|pptm|txt|md)\b", re.IGNORECASE)
+TABLE_FILE_NAME = re.compile(r"\(([^()\n]+\.(?:pdf|docx|pptx|pptm|txt|md))\)|`([^`\n]+\.(?:pdf|docx|pptx|pptm|txt|md))`",
+                             re.IGNORECASE)
+DOCUMENT_SUFFIXES = {".pdf", ".docx", *PPTX_SUFFIXES}
 CURLY_QUOTE = re.compile(r"“([^“”\n]{1,400})”")
 HAN = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 NUMBER = re.compile(r"(?<!\d)(?<!\d\.)\d+(?:,\d{3})*(?:\.\d+)?(?:[ \t]*[%％])?(?!\d|\.\d)")
@@ -283,6 +291,8 @@ def _document_pages(path: Path, data: bytes) -> list[Page]:
         text, _ = extract_pdf(data)
     elif path.suffix.lower() == ".docx":
         text, _ = extract_docx(data)
+    elif path.suffix.lower() in PPTX_SUFFIXES:
+        text, _, _ = extract_pptx(data)
     else:
         text = data.decode("utf-8", errors="replace")
     return split_pages(text)
@@ -726,10 +736,13 @@ def _document_details(path: Path, data: bytes) -> dict:
             if (title.lower().startswith("microsoft word -")
                     or title_key in {re.sub(r"\W+", "", part.lower()) for part in (path.name, path.stem)}):
                 title = ""
-        if not title:
-            title = next((line.strip().lstrip("# ") for page in _document_pages(path, data)
+        if not title:  # Word and PowerPoint have none above: their first line stands in
+            pages = _document_pages(path, data)
+            if path.suffix.lower() in PPTX_SUFFIXES:
+                count = max((page.number for page in pages), default=0)
+            title = next((line.strip().lstrip("# ") for page in pages
                           for line in PAGE_MARKER.sub("", page.text).splitlines() if line.strip()), "")
-    except (PdfiumError, BadZipFile, ParseError):
+    except (PdfiumError, BadZipFile, ParseError, ValueError):
         title = path.stem  # An unreadable document can still be listed by name.
     return {"sha256": hashlib.sha256(data).hexdigest(), "title": (title or path.stem)[:120], "pages": count}
 
@@ -754,7 +767,7 @@ def documents_index(root: Path) -> str:
     paths = []
     for folder, dirs, names in os.walk(ws.root):
         dirs[:] = [d for d in dirs if d not in excluded and not d.startswith(".")]
-        paths.extend(path for name in names if (path := Path(folder) / name).suffix.lower() in {".pdf", ".docx"}
+        paths.extend(path for name in names if (path := Path(folder) / name).suffix.lower() in DOCUMENT_SUFFIXES
                      and ws.contains(path))
     paths.sort(key=lambda path: path.relative_to(ws.root).as_posix())
     if not paths:
@@ -773,7 +786,8 @@ def documents_index(root: Path) -> str:
         key = json.dumps((name, stat.st_size, stat.st_mtime_ns), ensure_ascii=False)
         info = old[key] if key in old else _document_details(path, path.read_bytes())
         current[key] = info
-        pages = f" · {info['pages']} pages" if info["pages"] else ""
+        unit = "slides" if path.suffix.lower() in PPTX_SUFFIXES else "pages"
+        pages = f" · {info['pages']} {unit}" if info["pages"] else ""
         notes = _document_notes(ws, path, info["sha256"])
         entries.append(f"- {name} — {info['title']}{pages} · {notes}")
     if current != old:
@@ -937,8 +951,9 @@ def make_read_paper_tool(ws: Workspace, reader: Reader, budget: Callable[[], int
 
     return Tool(
         "ReadPaper",
-        "Give one document (PDF, Word or text) and a research question to a reader: a sub-agent with its own "
-        "context that reads the whole document and returns notes in which every item cites [file, page N]. "
+        "Give one document (PDF, Word, PowerPoint or text) and a research question to a reader: a sub-agent with "
+        "its own context that reads the whole document and returns notes in which every item cites [file, page N] "
+        "([file, slide N] for a deck). "
         f"The notes are saved in {NOTES_DIR}/<document>.md, and the same question on an unchanged document "
         "returns the saved notes without reading again. A long document is read in parts." + (
             f" ReadPaper calls made in the same turn run at the same time (up to {parallel})." if parallel > 1 else ""),

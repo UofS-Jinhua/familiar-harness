@@ -2,6 +2,7 @@ import { useLanguage, useText } from "../language";
 import { useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { api, type AgentEvent, type ModelMonitor, type MonitorView as MonitorData, type UsageBucket, type UsagePeriod } from "../api";
 import { CONTEXT_PARTS, kilo, partColor, partsOf, type Parts } from "../contextParts";
+import { pollWhileVisible } from "../poll";
 import { ViewSection } from "./ActivityBar";
 import { Codicon } from "./Codicon";
 import { useDismiss } from "./Menu";
@@ -535,14 +536,17 @@ export function MonitorPanel({ workDir, events, running, refreshKey, onClose }: 
   const [error, setError] = useState("");
   const [everything, setEverything] = useState(false);
   const [period, setPeriod] = useState<UsagePeriod>("7d");
+  const usage = useMemo(() => (events ?? []).filter((e) => e.type === "usage"), [events]);
+  // The Live tab shows the session's own steps when it has any, and then nothing /api/monitor returns: no need
+  // to ask (it reads every usage event in the database). Switching to Usage asks at once.
+  const unseen = tab === "live" && usage.length > 0;
   useEffect(() => {
+    if (unseen) return;
     const load = () => api.monitor(workDir, period, everything ? "all" : "project").then((d) => { setData(d); setError(""); })
       .catch((e) => setError(String(e.message ?? e)));
     load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
-  }, [workDir, refreshKey, period, everything]);
-  const usage = useMemo(() => (events ?? []).filter((e) => e.type === "usage"), [events]);
+    return pollWhileVisible(load, REFRESH_MS);
+  }, [workDir, refreshKey, period, everything, unseen]);
   return (
     <div className="mon-panel">
       <div className="mon-panel-head">

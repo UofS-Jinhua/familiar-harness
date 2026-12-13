@@ -1,5 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from "react";
 import { api, homeBackgroundUrl, type ChatRecord, type ProcessInfo, type ProjectEntry, type ProjectsView as ProjectsPayload } from "../api";
+import { pollWhileVisible } from "../poll";
 import { homeGreeting } from "../homeCalendar";
 import { useLanguage, useText, type UiLanguage } from "../language";
 import { startPaperScene, type SceneHandle } from "../paperScene";
@@ -130,17 +131,14 @@ export function HomeView({ dark, wallpaper, scene, background, sidebarOpen, proj
   useEffect(() => {
     let cancelled = false;
     const load = () => {
-      if (document.visibilityState !== "visible") return;
       api.processes().then((r) => { if (!cancelled) { setProcesses(r.processes); setError(""); } })
         .catch((e) => !cancelled && setError(String(e.message ?? e)));
     };
     load();
-    const timer = setInterval(load, 3000);
-    document.addEventListener("visibilitychange", load);
+    const stop = pollWhileVisible(load, 3000);
     return () => {
       cancelled = true;
-      clearInterval(timer);
-      document.removeEventListener("visibilitychange", load);
+      stop();
     };
   }, []);
 

@@ -240,6 +240,37 @@ What was done so far, briefly, in order.
 Do not list the files you changed or the commands you ran with their results: the program gives the \
 next session its own record of those, and the files are on disk to be read again."""
 
+# H49. The notes of a session that got stuck on a test of its own (``Agent._stuck``). Measured on a palace run: eight
+# sessions in a row were handed notes that said "nearly green, finish it first" with a page of what was wrong, and a
+# growing list of what not to retry (the simple approach two other runs succeeded with was on it). A model keeps to
+# its own notes where it passes over what the program says, so here they are asked for without any of that.
+HANDOFF_REQUEST_STUCK = """\
+{why} Write handoff notes for a change of course. `{script}`, a script you wrote in this task, has kept \
+failing, and the plan has not got past step {id} ({step}) while {waiting} other steps wait. The next \
+session must not carry on there: notes that say "nearly done, finish it first" send one session after \
+another back to the same place.
+
+These notes replace all earlier ones, the lists of what not to retry included. Leave out what is wrong \
+with `{script}`, how to fix it and how close it is. Do not call any tools; reply with the notes only, \
+in these four sections, in this order, under exactly these headings:
+
+## Next
+How the rest gets done without `{script}`:
+1. The simplest thing that will do for step {id}: what the library or the platform already offers instead \
+of your own code, or a much smaller version. Name the file to replace. If what is there can be built on as \
+it is, say so and leave it.
+2. Step {next} ({next_step}): the first file to write, and what goes into it.
+3. How to look at the result itself early on: the page to open or the program to run.
+
+## Do not retry
+`{script}`, and any other test of the same thing. Then only what would break the new course, if anything.
+
+## Decisions
+Only what holds whatever the approach: what the user asked for, names, where files go.
+
+## Done
+One or two lines."""
+
 WRITE_HANDOFF_REQUEST = """\
 This writing session is ending and a fresh session will continue with none of this conversation. \
 Write handoff notes that replace any earlier notes, carrying over what still matters. Do not call \
@@ -279,6 +310,9 @@ HANDOFF_WHY_REWORK = ("A step's check kept failing after it was reworked twice, 
                       "may be continued later by a fresh session with none of this conversation.")
 HANDOFF_WHY_STALLED = ("The task kept stalling after a specific reminder, so this run stops here. The task "
                        "may be continued later by a fresh session with none of this conversation.")
+HANDOFF_WHY_START_OVER = ("The task kept going round in circles after a reminder, so this session stops here and a "
+                          "fresh session will go on with none of this conversation. What was being repeated did "
+                          "not work: say what to do instead, not how close it was.")
 HANDOFF_WHY_BUDGET = ("The task reached its cost limit, so this run stops here. The task may be continued "
                       "later by a fresh session with none of this conversation.")
 # H19b: the two ways a notes reply goes wrong that used to end in the mechanical digest or in cut-off notes.
@@ -308,6 +342,10 @@ STEPS_LEFT_LAST = (
 )
 
 # H18a: the user continues a task that ended unfinished (the step limit, a stop, an error, a crash).
+STARTED_OVER_INTRO = (
+    "An earlier session of this task kept going round in circles and was stopped; it and the sessions before it "
+    "left these notes. The latest say what to do instead of what was being repeated: take that course."
+)
 RESUMED_INTRO = (
     "An earlier run of this task ended before the task was finished (it ran out of steps or sessions, was "
     "stopped, or failed). The files are as it left them. It left these notes:"
@@ -479,6 +517,13 @@ PLAN_REOPENED_UNCHANGED = (
 )
 # Measured on a voxel-island run: `node --input-type=module smoke test of terrain/meshing count` failed every
 # time the program ran it, and the step it was the check of stalled the task twice.
+# H48: one check named by several steps. Measured: five of seven steps named `npm run build`, and each was ticked by
+# it as soon as it became current; at finish four open steps were ticked by one build.
+PLAN_CHECK_SHARED = (
+    "\n[note: steps {ids} all name `{check}` as their check. One pass of it cannot tell those steps apart, so it "
+    "completes none of them: mark each yourself when it is done, or give each a check of its own (the test or "
+    "script that shows that step's work): Plan, update=[{{\"id\": N, \"check\": \"<that command>\"}}].]"
+)
 PLAN_CHECK_NOT_A_COMMAND = (
     "\n[note: step {id}'s check `{check}` is not a command that can run: {why}. A check is run exactly as "
     "written, so it is the command itself: the script you run (`node tmp/smoke.mjs`), a test run. The step "
@@ -535,7 +580,7 @@ REWORK_LIMIT = ("step {id} ({step}) failed its check {times} times after it was 
 
 STALL_REMINDER = ("\n[stall: {evidence}. Change your approach, or call finish(success=false) and explain "
                   "where you are blocked.]")
-STALL_STOP = "\n[stall: {evidence}. The run stops here; you will be asked for notes on what remains.]"
+STALL_STOP = "\n[stall: {evidence}. This session stops here; you will be asked for notes on what remains.]"
 
 # H2b: a task spreading over several files with no plan recorded. Refused once, with the way through for a
 # job that really is small; at light guidance the same is only said after the write.
@@ -588,6 +633,47 @@ PROGRAM_RAN_HIDDEN = ("\n[note: the exit code you saw was not the check's own, s
 PROGRAM_HIDDEN_PASSED = "it passed."
 PROGRAM_HIDDEN_FAILED = "it failed, exit code {code}. The end of its output:\n{tail}"
 PROGRAM_TAIL_LINES = 12  # of a failed run's output, where the model is told
+
+# H49: a test the task wrote itself keeps failing while the rest of the plan waits. Deferring it is the point, not
+# dropping it: the failure stays on record and the finish gates still ask about it.
+STUCK_TEST_HOLD = (
+    "Error: not written yet. `{check}` has failed {count} times in a row with changes in between. `{script}` is a "
+    "script you wrote in this task, so it may be the script that is wrong; and {waiting} other steps of the plan "
+    "are waiting.\n"
+    "Leave it for now:\n"
+    "- go on with step {next} ({step}): Plan with update=[{{\"id\": {id}, \"status\": \"pending\"}}, {{\"id\": {next}, "
+    "\"status\": \"in_progress\"}}]. Once there is something to see, look at the result itself (open the page, run "
+    "the program): it shows whether the code or the script is wrong, and then you come back to step {id};\n"
+    "- if nothing can be built on it yet, use a simpler approach (what the library already offers) instead of "
+    "another fix;\n"
+    "- if you know exactly what is wrong, send the same call again and it is written."
+)
+# H48 (opt-in `step-driver`): the plan moves one step at a time. Before a write, a step left behind by the work is
+# settled first: by its check passing, by the model marking it or changing the plan, or by the same call again.
+# Measured on a palace run: 15 stale-plan reminders went unanswered and steps 2-7 were marked in one call at the end;
+# the model updated the plan only when a call of its was refused.
+STEP_DRIVER_HOLD = (
+    "Error: not written yet. The plan moves one step at a time: step {id} of {total} has been the current step for "
+    "{steps} steps while files changed ({files}), and the plan has not moved.\n"
+    "Step {id}: {step}{accept}{check}{later}\n"
+    "Settle it before writing on:\n"
+    "- step {id} is done: mark it, Plan with update=[{{\"id\": {id}, \"status\": \"completed\"}}], then go on with "
+    "the next step;\n"
+    "- the work has moved on to a later step: finish or mark step {id} first, or put the steps in the order you "
+    "are doing them with Plan;\n"
+    "- this write is still part of step {id}: send the same call again and it is written."
+)
+STEP_DRIVER_ACCEPT = " Done when: {accept}."
+STEP_DRIVER_CHECK = " Its check: `{check}`{ran}."
+STEP_DRIVER_FAILED = "; the program ran it just now, and it failed: {detail}"
+STEP_DRIVER_INVALID = "; it cannot prove the step ({detail}): replace it with Plan, update=[{{\"id\": {id}, \"check\": ...}}]"
+STEP_DRIVER_NOT_RUN = "; the program did not run it ({detail}): run it yourself"
+STEP_DRIVER_NO_CHECK = " It has no check, so only you can say when it is done."
+STEP_DRIVER_SHARED = ("; step {ids} names it too, so a pass cannot tell which step it proves: mark this one yourself "
+                      "when it is done, or give it a check of its own")
+PLAN_STALE_SHARED = (" Step {ids} names it too, so a pass of it cannot mark this step: mark it yourself when it is "
+                     "done, or give it a check of its own.")
+STEP_DRIVER_LATER = "\nAlready passing on the current files: the check of step {ids}."
 
 # H2e: finish(success=true) while steps of the plan are not completed. Two honest ways out.
 PLAN_OPEN_BLOCKS_FINISH = (
@@ -644,6 +730,35 @@ MAX_STEERS_CHARS = 2000  # of the user's later messages carried into a fresh ses
 
 # H15. Measured: a correction the user sent mid-task was written into 5,000 characters of handoff notes, the
 # next session did the original task only, and reported success. So the program carries the words itself.
+# A follow-up in a chat with earlier tasks (code mode): measured on 14 follow-ups to a finished voxel palace, the
+# seven that asked for a change and the two plain questions went right, and all three ideas or doubts ("would
+# fireflies look good?", "is the pagoda too tall?", "a few people walking about would bring it to life") were
+# built at once. Not in the system prompt: a first task such as a bug report ("X fails when Y") is to be fixed.
+FOLLOW_UP_INTENT = """\
+## This message follows the tasks above
+Read it as a colleague would. If it asks a question or shares an idea, a doubt or a wish ("would X look good?", \
+"is X too tall?", "it would be nice if ...", "what do you think of ...") and asks for no change, answer it from \
+the project's code: give your view and recommendation, and say what the change would take (which files, how \
+much work, the risks). Where the answer needs a number or a look the code does not give, one or two light \
+checks are enough (measure a size, look at a screenshot; scratch files in ./tmp/ are fine): do not read \
+library sources, build test pages or write a series of scripts just to answer it. Do not edit or create \
+project files for such a message; the user will ask for the change when they want it. If it asks you to make, \
+add, change or fix something ("add X", "make X lower", "can you change X to Y?", "X is broken, fix it"), \
+reports that something is broken or wrong, even without asking for a fix ("booking a table gives a 500"), or \
+says to go ahead with an idea, do it. If a reported fault does not show once you have read the code it points \
+to and tried the case it describes, stop searching and change no project files (no diagnostics either): \
+finish, saying what you checked and what you saw, and ask the user for the steps that show it or the full \
+error."""
+
+# Ask mode (agent/chat.py): a Code agent with read-only tools, for a question the user does not want built. The
+# note goes in the first message like FOLLOW_UP_INTENT, so the system prompt stays the read-only Code one.
+ASK_MODE = """\
+## Ask mode: answer, change nothing
+The user chose Ask for this message: they want an answer, not a change. Your tools here read the project but \
+cannot write, edit or run commands. Answer from the project's code; look at a page only when the answer needs \
+it. If the message asks for a change, do not try to make it: say what it would take (which files, how much \
+work, the risks) and that switching to Code will have it made."""
+
 STEERS_SECTION = """\
 # Messages the user sent while you worked (they override the task where they differ)
 
@@ -730,7 +845,7 @@ done or change it.
 def build_session_message(
     task: str, chat_context: str = "", notes: list[tuple[int, str]] | None = None, continuation: int = 0,
     attachments: str = "", plan: str = "", progress_limit: int = MAX_PROGRESS_CHARS,
-    steers: list[str] | None = None, record: str = "", chapter_pack: str = "",
+    steers: list[str] | None = None, record: str = "", chapter_pack: str = "", started_over: bool = False,
 ) -> str:
     """The first user message of a session: earlier chat tasks, the task, attachments, what the user said
     later, handoff notes, plan.
@@ -747,6 +862,8 @@ def build_session_message(
         record: The program's own record of the files changed and the checks run (``handoff.render_facts``),
             shown after the notes.
         chapter_pack: Fresh manuscript continuity, after memory/history and before the original task.
+        started_over: A session of this run stalled and the task went on in a fresh one (``stall-restart``): the
+            notes say so, so that they are read as a change of course, not as a context handoff.
     """
     if not chat_context and not notes and not plan and not steers and not record and not chapter_pack:
         return f"{task}\n\n{attachments}" if attachments else task
@@ -760,6 +877,7 @@ def build_session_message(
         parts.append(STEERS_SECTION.format(steers=capped_steers(steers)))
     if notes:
         left = (RESUMED_INTRO if any(number == 0 for number, _ in notes)
+                else STARTED_OVER_INTRO if started_over
                 else "Earlier sessions ran out of context and left these notes:")
         parts.append(f"# Progress so far (continuation {continuation})\n\n"
                      f"{left}\n\n{capped_progress(notes, progress_limit)}")
@@ -913,11 +1031,6 @@ def format_instructions(files: list[Instruction]) -> tuple[str, str] | None:
         body += ("\n\n[Cut here to keep every request small: " + "; ".join(left_out)
                  + ". Read the rest when the task touches what it may cover.]")
     return ", ".join(item.path for item in files), body
-
-
-def project_instructions(root: Path) -> tuple[str, str] | None:
-    """Root rules in the stable system prompt; copies and short pointers are skipped."""
-    return format_instructions(root_instructions(root))
 
 
 OUTLINE_RULE = (

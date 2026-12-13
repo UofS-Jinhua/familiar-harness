@@ -201,6 +201,22 @@ def test_attachments_upload_run_and_steer(client, llm, project):
     assert [a["name"] for a in task["attachments"]] == ["shot.png", "note.md"]
 
 
+def test_discover_asks_again_right_after_a_failure(client, llm):
+    """The user starts the server and clicks Discover at once: not refused as "not reachable a moment ago"."""
+    import socket
+
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]  # nothing listens here once it is closed
+    client.put("/api/providers/later", json={"base_url": f"http://127.0.0.1:{port}/v1"}, headers=AUTH)
+    first = client.get("/api/providers/later/discover", headers=AUTH)
+    second = client.get("/api/providers/later/discover", headers=AUTH)
+    assert first.status_code == second.status_code == 502
+    assert "a moment ago" not in second.json()["detail"]
+    client.put("/api/providers/later", json={"base_url": llm.base_url}, headers=AUTH)
+    assert client.get("/api/providers/later/discover", headers=AUTH).json()["models"][0]["model_id"] == "test-model"
+
+
 def test_registry_management(client, llm, isolated_home):
     import json
 

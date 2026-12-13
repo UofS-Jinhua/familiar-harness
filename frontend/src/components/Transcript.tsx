@@ -126,7 +126,8 @@ function autoTitle(auto: AutoMode, mode: string, t: Words): string {
 
 /** A mode's name as the interface shows it. */
 function modeName(mode: string, t: Words): string {
-  return mode === "research" ? t("Research", "研究") : mode === "write" ? t("Write", "写作") : mode === "chat" ? t("Chat", "聊天") : t("Code", "代码");
+  return mode === "research" ? t("Research", "研究") : mode === "write" ? t("Write", "写作") : mode === "chat" ? t("Chat", "聊天")
+    : mode === "ask" ? t("Ask", "提问") : t("Code", "代码");
 }
 
 function Thinking({ text, live, tokens }: { text: string; live: boolean; tokens?: number }) {

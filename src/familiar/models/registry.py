@@ -89,6 +89,9 @@ class ModelSpec:
     thinking_off: dict[str, Any] = field(default_factory=dict)
     effort_levels: dict[str, dict[str, Any]] = field(default_factory=dict)
     default_effort: str = ""
+    # Whether earlier replies go back with their thinking; None: where it is known to be wanted
+    # (``openai_compat.sends_thinking``).
+    send_thinking: bool | None = None
     max_output_tokens: int = 16384
     # A session's first step plans the whole job, so it may think longer than the steps that carry it out.
     max_output_tokens_first: int = 0  # 0: the same as max_output_tokens
@@ -333,6 +336,8 @@ class Registry:
                 found.append(f"model {m.name!r}: mode params cannot replace messages, tools, model or streaming")
             if not 0 < m.continue_at <= 1:
                 found.append(f"model {m.name!r}: continue_at must be in (0, 1]")
+            if m.send_thinking not in (None, True, False):
+                found.append(f"model {m.name!r}: send_thinking must be true, false or null")
             if m.guidance not in ("", *GUIDANCE_LEVELS):
                 found.append(f"model {m.name!r}: guidance must be one of {', '.join(GUIDANCE_LEVELS)} (or empty)")
         for name, r in self.roles.items():

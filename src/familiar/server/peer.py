@@ -183,6 +183,7 @@ def create_peer_app(store: Store, runner: TaskRunner, hub: Hub, identities: tail
                          memory_to_cloud=settings.get("memory_to_cloud") is not False,
                          chat_history_search=settings.get("chat_history_search") is True,
                          plan_approval=settings.get("plan_approval") is True,
+                         step_driver=settings.get("step_driver") is True,
                          chapter_sessions=chapter_sessions_setting(settings.get("chapter_sessions")),
                          mode=settings_mode(settings), auto_title=chat_id is None,
                          by_device=who(request))

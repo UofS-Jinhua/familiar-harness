@@ -503,7 +503,6 @@ button.status-item.warning:hover:not(:disabled) { background: #c72e0f; filter: b
   border-bottom: 1px solid var(--border); background: var(--bg); font-size: 13px; white-space: nowrap;
 }
 .chat-header .crumb { flex: none; gap: 5px; }
-.chat-header .crumb.chat-name, .chat-header .crumb.branch { flex: 0 1 auto; }
 .chat-header select { min-width: 0; }
 .chat-header .crumb.dim { margin-left: 0; }
 .chat-header .branch { color: var(--branch); overflow: hidden; text-overflow: ellipsis; }
@@ -639,6 +638,7 @@ button.base-pick:hover:not(:disabled), button.base-pick.open { background: var(-
 .tool-open:hover:not(:disabled) { color: var(--text); }
 .tool-head { width: 100%; border: none; border-radius: 0; background: transparent; gap: 8px; padding: 4px 10px; text-align: left; }
 .tool-head:hover:not(:disabled) { background: var(--list-hover); }
+.tool-source { font-size: 11px; line-height: 1.4; padding: 0 6px; border-radius: 999px; background: var(--panel-2); border: 1px solid var(--border); color: var(--dim); flex-shrink: 0; white-space: nowrap; }
 .tool-name { font-weight: 600; font-family: var(--mono); font-size: 12.5px; }
 .tool-args { flex: 1; min-width: 0; font-family: var(--mono); font-size: 12.5px; color: var(--dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-verdict { font-size: 11.5px; padding: 0 8px; border-radius: 999px; white-space: nowrap; }
@@ -769,18 +769,6 @@ button.task-steps-toggle.live { color: var(--text); }
 .welcome h2 { margin-bottom: 6px; font-weight: 400; font-size: 20px; }
 .welcome-keys { margin-top: 18px; }
 .welcome.start { max-width: 720px; margin-top: 10vh; text-align: left; }
-.welcome-title { display: flex; align-items: center; gap: 16px; margin-bottom: 36px; }
-.welcome-title h1 { margin: 0; font-size: 30px; font-weight: 400; }
-.welcome-title p { margin: 2px 0 0; font-size: 14px; }
-.welcome-title img { opacity: .9; }
-.welcome-columns { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 24px 40px; }
-.welcome-columns h3 { margin: 0 0 8px; font-size: 15px; font-weight: 400; }
-.link-row {
-  width: 100%; justify-content: flex-start; gap: 8px; padding: 3px 0; border: none; background: transparent;
-  color: var(--accent-text); overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
-}
-.link-row:hover:not(:disabled) { background: transparent; text-decoration: underline; }
-.link-row .dim { overflow: hidden; text-overflow: ellipsis; }
 
 /* dialogs */
 .modal-backdrop { position: fixed; inset: 0; background: rgba(0, 0, 0, .35); display: flex; align-items: center; justify-content: center; z-index: 20; }
@@ -902,6 +890,15 @@ button.task-steps-toggle.live { color: var(--text); }
 .form-grid input, .form-grid select, .form-grid textarea { padding: 4px 8px; max-width: none; }
 .form-grid textarea { resize: vertical; font: 12px/1.5 var(--mono); }
 .form-grid .wide { grid-column: 1 / -1; }
+.web-chain { display: flex; flex-direction: column; gap: 6px; }
+.web-chain-row { display: flex; flex-direction: column; gap: 6px; padding: 6px 8px; border: 1px solid var(--border); border-radius: var(--radius); background: var(--panel); }
+.web-chain-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.web-chain-head button { padding: 1px 6px; min-width: 24px; }
+.web-chain-row label.web-ask { flex-direction: row; align-items: center; gap: 4px; color: var(--text); cursor: pointer; margin-right: 4px; }
+.web-chain-body { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.web-chain-body input { flex: 1 1 200px; min-width: 160px; }
+.web-chain-add { display: flex; align-items: center; gap: 6px; }
+.web-chain-add select { max-width: 220px; }
 .mono { font-family: var(--mono); }
 
 /* the agent's questions (AskUser) */
@@ -1091,7 +1088,6 @@ button.task-steps-toggle.live { color: var(--text); }
 .remote-header .remote-where { font-weight: 600; }
 .remote-header .chat-header-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
 .remote-header .spacer { flex: 1; }
-.remote-note { padding: 10px 14px; border-top: 1px solid var(--border); }
 
 /* Settings dialog pages */
 .settings-tabs { display: flex; gap: 2px; border-bottom: 1px solid var(--border); margin: 0 0 10px; }
@@ -1118,7 +1114,6 @@ button.task-steps-toggle.live { color: var(--text); }
 .metric { display: flex; flex-direction: column; min-width: 0; cursor: default; }
 .metric-value { font-size: 14px; font-weight: 600; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .metric-label { font-size: 11px; color: var(--dim); }
-.monitor-note { margin: 2px 10px 8px 20px; }
 
 /* ---- Monitor (MonitorView.tsx): live tiles, the context window split by part, per-step and trend charts.
    Chart colors: a validated categorical palette, its own steps in each theme (series 1-8, fixed order). */
@@ -1558,7 +1553,6 @@ button.new-session-row .chat-title { color: var(--accent-text); }
 .setting-error { color: var(--error); }
 .setting-control { flex: none; display: flex; align-items: center; }
 .setting-stack { display: flex; flex-direction: column; align-items: flex-end; gap: 6px; }
-.setting-buttons { display: flex; gap: 6px; }
 .background-picker { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 8px; max-width: 420px; }
 .background-item { position: relative; display: inline-flex; }
 .background-tile { flex-direction: column; gap: 3px; padding: 3px; border: 1px solid var(--border); border-radius: 8px; background: var(--bg); color: var(--dim); font-size: 11px; }

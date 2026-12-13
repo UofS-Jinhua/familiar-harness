@@ -195,6 +195,32 @@ def test_repo_status(repo):
     assert wm.repo_status(repo.parent).repo is None
 
 
+def test_repo_status_lists_every_branch_and_reads_chat_records_in_one_go(repo, monkeypatch):
+    """The page asks for this every 10 s: 9 git processes, and 4 more for each chat branch, before."""
+    for chat in ("chat1", "chat2"):
+        wm.prepare(repo, chat)
+    calls = []
+    real = git.git
+    monkeypatch.setattr(git, "git", lambda *args, **kw: calls.append(args[0]) or real(*args, **kw))
+    status = wm.repo_status(repo)
+    assert status.branch == "main" and status.branches == ["la/chat1", "la/chat2", "main"]  # la/ sorts first
+    assert [p.branch for p in status.pending] == ["la/chat1", "la/chat2"]
+    assert len(calls) == 4 + 2 * 2  # root, status, branches, chat records; then commits and files per branch
+    calls.clear()
+    assert wm.pending(repo) == [wm.load(repo, "chat1"), wm.load(repo, "chat2")]
+
+
+def test_repo_status_on_a_detached_head_and_before_the_first_commit(repo, tmp_path):
+    git.git("checkout", "-q", "--detach", cwd=repo)
+    status = wm.repo_status(repo)
+    assert status.branch is None and status.branches == ["main"]
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    git.git("init", "-q", "-b", "trunk", cwd=empty)
+    status = wm.repo_status(empty)
+    assert (status.branch, status.branches, status.pending) == ("trunk", [], [])
+
+
 def test_work_dir_in_a_subdirectory(repo):
     (repo / "pkg").mkdir()
     (repo / "pkg" / "m.py").write_text("x = 1\n", encoding="utf-8")

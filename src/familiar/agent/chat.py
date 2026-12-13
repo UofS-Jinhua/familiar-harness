@@ -25,7 +25,7 @@ from familiar.agent.loop import Agent, AgentResult, EventSink, Resume, StepRevie
 from familiar.agent.other_sessions import other_sessions
 from familiar.agent.rules import feature
 from familiar.agent.task_state import Closure, closure_state, read_closure
-from familiar.agent.prompts import SCRATCH_NOTE, worktree_note
+from familiar.agent.prompts import ASK_MODE, FOLLOW_UP_INTENT, SCRATCH_NOTE, worktree_note
 from familiar.agent.automode import choose_mode
 from familiar.agent.research import documents_index, notes_index, reader_role
 from familiar.agent.review import (
@@ -127,6 +127,16 @@ def select_history(tasks: list[TaskRecord]) -> list[tuple[int, TaskRecord]]:
     return numbered[:HISTORY_HEAD] + numbered[-(MAX_HISTORY - HISTORY_HEAD):]
 
 
+def continued_chain(tasks: list[TaskRecord], continued: str) -> set[str]:
+    """The task a new one continues, and the ones that task continued: one piece of work, whose latest notes replace
+    the earlier ones."""
+    by_id, chain = {record.id: record for record in tasks}, set()
+    while continued in by_id and continued not in chain:
+        chain.add(continued)
+        continued = by_id[continued].continues
+    return chain
+
+
 def _clip(text: str, limit: int) -> str:
     text = text.strip()
     return text if len(text) <= limit else text[:limit] + f"\n[... {len(text) - limit} more characters]"
@@ -142,11 +152,13 @@ def format_history(tasks: list[TaskRecord], paths: dict[str, str] | None = None,
             are listed, not shown again, and the model can Read them.
         result_chars: How much of each earlier result is shown.
         continued: The id of the task the new one continues: its result and plan open the new task in full,
-            so the history keeps one line of it.
+            so the history keeps one line of it, and of the tasks it continued (``continued_chain``). Measured (H49):
+            a task continued five times opened with five generations of notes, all saying to finish the same test.
     """
     if not tasks:
         return ""
     selected = select_history(tasks)
+    chain = continued_chain(tasks, continued)
     parts = ["## Earlier tasks in this chat (for reference)"]
     if len(selected) < len(tasks):
         parts.append(f"({len(tasks) - len(selected)} tasks in the middle of the chat are omitted.)")
@@ -157,7 +169,7 @@ def format_history(tasks: list[TaskRecord], paths: dict[str, str] | None = None,
         if files:
             task += "\nAttachments: " + ", ".join(files)
         parts.append(f"### Task {number}\n{task}")
-        if record.id == continued:
+        if record.id in chain:
             parts.append(f"### Result {number} ({status})\n{CONTINUED_RESULT}")
             continue
         result = _clip(record.result, result_chars) if record.success else unfinished_result(record, result_chars)
@@ -211,9 +223,10 @@ class ChatSession:
         self.model_commit_messages = model_commit_messages
         self.review = review  # after a successful task, have the reviewer role read the diff
         self.subtasks = subtasks  # offer the Task tool: work that would fill the context goes to a sub-agent
-        # "code"; "research": papers go to readers, notes and reports are written; "auto": the task's model
-        # picks code/research/write before each task starts; "write": project manuscripts; "chat": creative work in
-        # data/chat/<chat id>/ (agent/companion.py). Chat is a place, not a choice: its chats are all there.
+        # "code"; "ask": a Code agent with read-only tools that answers and changes nothing; "research": papers go
+        # to readers, notes and reports are written; "auto": the task's model picks code/research/write before
+        # each task starts; "write": project manuscripts; "chat": creative work in data/chat/<chat id>/
+        # (agent/companion.py). Chat is a place, not a choice: its chats are all there.
         self.mode = "chat" if is_chat(self.work_dir) else mode
         if self.mode == "chat":
             self.work_dir = chat_dir().resolve()
@@ -613,7 +626,7 @@ class ChatSession:
     def _take_snapshot(self, root: Path) -> None:
         """Without a worktree, record the folder now, so the review (and a direct commit) sees this task's changes."""
         self.snapshot, self._unseen, self._direct_commits = None, "", False
-        if self.worktree is not None or self.mode == "chat":
+        if self.worktree is not None or self.mode in ("chat", "ask"):  # Ask changes nothing: nothing to compare
             return
         self._direct_commits = not is_scratch(root) and commits_directly(root)
         if not (self.review or self._direct_commits or self._checkpoints):
@@ -922,8 +935,9 @@ class ChatSession:
             self._continued_tasks = list(dict.fromkeys([continues, *(step["checkpoint"].split("/")[-2]
                 for step in self._task_plan if step.get("checkpoint"))]))
         paths, placed = self._place_attachments(workspace.root, earlier, attachments)
+        chain = continued_chain(earlier, continues)
         stopped = ({record.id: self._stopped(record) for _, record in select_history(earlier)
-                    if not record.success and record.id != continues and record.state.get("plan")}
+                    if not record.success and record.id not in chain and record.state.get("plan")}
                    if feature("task-state") else None)
         history = format_history(earlier, paths,
                                  MAX_CHAT_RESULT_CHARS if self.mode == "chat" else MAX_RESULT_CHARS,
@@ -938,6 +952,11 @@ class ChatSession:
                                  previous=previous.mode if previous else "", previous_task=previous.task if previous else "",
                                  stop_event=self.agent_options.get("stop_event"))
             mode, auto_mode = choice.mode, choice.to_event()
+        if mode == "code" and earlier and not continues and continued is None and feature("follow-up-intent"):
+            history += "\n\n" + FOLLOW_UP_INTENT  # a question or an idea is answered, not built (prompts.py)
+        ask = mode == "ask"  # the user wants an answer: Code's prompt with read-only tools, and no review
+        if ask:
+            history = f"{history}\n\n{ASK_MODE}" if history else ASK_MODE
         self._checkpoints = mode == "code" and feature("checkpoints")
         self._checkpoint_failed = False
         self._completed_steps = {step["id"] for step in self._task_plan if step["status"] == "completed"}
@@ -987,6 +1006,8 @@ class ChatSession:
                  notes_index(workspace.root) if mode == "research" else ""]
         history = "\n\n".join(part for part in (*known, history) if part)
         delegate = None
+        # Not for Ask: on one local GPU a sub-agent re-reads what the task already read and is no faster. Measured
+        # in 24 Ask runs: 3 of the 4 that delegated hit the probe's step cap, all 20 that did not answered.
         if self.subtasks and mode in ("code", "research"):
             delegate = make_delegate(
                 self.registry, workspace, self.store, self.chat_id, lambda: self.task_id, self._record,
@@ -1002,6 +1023,8 @@ class ChatSession:
                                  stop_event=self.agent_options.get("stop_event"), task_model=self.task_model,
                                  live=self._live, task_budget=self.budget, task_taint=self.taint, task_sources=self.sources)
         options = dict(self.agent_options)
+        if ask:
+            options["read_only"] = True
         if options.get("effort") is None and options.get("thinking") is None and earlier:
             saved = self.store.settings().get(f"effort:{self.chat_id}") or earlier[-1].effort
             if saved:
@@ -1010,7 +1033,7 @@ class ChatSession:
         self.agent = Agent(self.registry, workspace, git_note=git_note, on_event=self._record,
                            delegate=delegate, reader=reader, step_reviewer=self._step_review if mode == "code" else None,
                            step_unreviewed=self._finish_unreviewed if mode == "code" else None,
-                           mode=mode, auto_mode=auto_mode, task_budget=self.budget, task_taint=self.taint, task_sources=self.sources,
+                           mode="code" if ask else mode, ask=ask, auto_mode=auto_mode, task_budget=self.budget, task_taint=self.taint, task_sources=self.sources,
                            task_start=self._task_start(),
                            memory=memory, memory_root=self.work_dir,
                            chapter_sessions=self.chapter_sessions,
@@ -1073,7 +1096,7 @@ class ChatSession:
         if workspace_event is not None:
             self._record(workspace_event)
         # The run's own settings, beside task_start's harness and model: what a later comparison needs to know.
-        self._record({"type": "run_config", "review": self.review and mode not in ("write", "chat"),
+        self._record({"type": "run_config", "review": self.review and mode not in ("write", "chat", "ask"),
                       "isolate": self.isolate, "branch": self.worktree is not None,
                       "direct_commits": self._direct_commits, "snapshot": self.snapshot is not None,
                       "subtasks": delegate is not None, "max_steps": self.agent.max_steps,
@@ -1083,7 +1106,7 @@ class ChatSession:
         scratch = Scratch.take(workspace.root) if self.worktree is None and feature("scratch-cleanup") else None
         try:
             result = self.agent.run(task, chat_context=history, attachments=placed, resume=resume)
-            if self.review and result.success and mode != "write":
+            if self.review and result.success and mode not in ("write", "ask"):
                 result = self._reviewed(task, result)
         except BaseException:
             self._halt(workspace)

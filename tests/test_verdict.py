@@ -28,17 +28,20 @@ def allow(*_args, **_kwargs) -> bool:
 
 
 def checker(project: Path) -> None:
-    """check.py passes unless a.txt says "bad", and counts its runs in runs.txt."""
+    """check.py passes unless a.txt says "bad", and counts its runs in .cache/runs.txt: a folder the program does not
+    put back after its own reruns (``KeptFiles``)."""
+    (project / ".cache").mkdir(exist_ok=True)
     (project / "a.txt").write_text("good\n", encoding="utf-8")
     (project / "check.py").write_text(
         "import sys\nfrom pathlib import Path\n"
-        "with open('runs.txt', 'a') as f:\n    f.write('x')\n"
+        "with open('.cache/runs.txt', 'a') as f:\n    f.write('x')\n"
         "bad = 'bad' in Path('a.txt').read_text()\n"
         "print('a.txt is bad' if bad else 'a.txt is fine')\nsys.exit(1 if bad else 0)\n", encoding="utf-8")
 
 
 def runs(project: Path) -> int:
-    return len((project / "runs.txt").read_text()) if (project / "runs.txt").is_file() else 0
+    counted = project / ".cache" / "runs.txt"
+    return len(counted.read_text()) if counted.is_file() else 0
 
 
 def write(text: str) -> tuple[str, dict]:

@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { api, homeBackgroundUrl, type ShareState } from "../api";
+import { pollWhileVisible } from "../poll";
 import type { ThemeChoice } from "../theme";
 import { useLanguage, useText, type UiLanguage } from "../language";
 import { Codicon } from "./Codicon";
@@ -45,6 +46,8 @@ export interface GeneralSettingsProps {
   onStepExtension: (on: boolean) => void;
   planApproval: boolean;
   onPlanApproval: (on: boolean) => void;
+  stepDriver: boolean;
+  onStepDriver: (on: boolean) => void;
   stepReview: StepReview;
   onStepReview: (value: StepReview) => void;
   /** Undefined when the registry has no cloud model a task could move to. */
@@ -127,8 +130,7 @@ function ShareRow() {
   useEffect(() => {
     const load = () => api.share().then(setState).catch((e) => setError(String(e.message ?? e)));
     load();
-    const timer = setInterval(load, 3000);
-    return () => clearInterval(timer);
+    return pollWhileVisible(load, 3000);
   }, []);
   const toggle = async (on: boolean) => {
     setBusy(true);
@@ -303,6 +305,9 @@ export function GeneralSettings(props: GeneralSettingsProps) {
         </Row>
         <Row label={t("Confirm plans", "确认计划")} detail={t("In a code task, show the agent's first plan and wait for Go ahead or what to change; a change is sent to the agent as your message. Not asked when nobody can answer (an unattended run).", "代码任务记下第一份计划后先给你看，等你选「Go ahead」或写下要改的地方；要改的话会作为你的插话发给助手。无人值守时不问。") }>
           <Switch on={props.planApproval} onChange={props.onPlanApproval} label={t("Confirm plans", "确认计划")} />
+        </Row>
+        <Row label={t("Step through plans", "按计划逐步推进")} detail={t("In a code task, when files keep changing and the plan has not moved, the next write waits until the current step is settled: its check passes, or the agent marks it or changes the plan. At most twice per step.", "代码任务里，文件一直在改、计划却没动时，下一次写文件前先把当前步骤收住：检查通过就打勾，否则让助手标完成或改计划。每步最多拦两次。") }>
+          <Switch on={props.stepDriver} onChange={props.onStepDriver} label={t("Step through plans", "按计划逐步推进")} />
         </Row>
         <Row label={t("Step review", "逐步审查")} detail={t("Review completed plan steps before continuing. Auto uses a cloud reviewer for plans with at least four steps when the step changes more than 40 lines. On reviews any nonempty step diff.", "完成计划步骤后先审查再继续。自动：云端审查者、计划至少四步、这一步改动超过 40 行时审查。开启：这一步有改动就审查。") }>
           <Segmented label={t("Step review", "逐步审查")} value={props.stepReview} onChange={props.onStepReview}

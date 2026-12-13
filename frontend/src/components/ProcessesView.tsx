@@ -1,6 +1,7 @@
 import { useText } from "../language";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { api, type ProcessInfo } from "../api";
+import { pollWhileVisible } from "../poll";
 import { ViewPane } from "./ActivityBar";
 import { Codicon } from "./Codicon";
 import { confirmAction } from "./ConfirmDialog";
@@ -56,8 +57,7 @@ export function ProcessesView({ workDir, onChanged, onOpenChat }: {
   }, [onChanged]);
   useEffect(() => {
     load();
-    const timer = setInterval(load, REFRESH_MS);
-    return () => clearInterval(timer);
+    return pollWhileVisible(load, REFRESH_MS);
   }, [load]);
 
   const groups = useMemo(() => {

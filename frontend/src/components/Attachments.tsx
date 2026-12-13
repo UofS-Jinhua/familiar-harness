@@ -12,6 +12,8 @@ export function formatSize(bytes: number): string {
 export function describeAttachment(a: Pick<AttachmentInfo, "kind" | "size" | "pages" | "lines" | "images">): string {
   if (a.kind === "pdf") return a.pages ? `PDF · ${a.pages} pages` : "PDF";
   if (a.kind === "docx") return a.images ? `Word · ${a.images} images` : "Word";
+  if (a.kind === "xlsx") return a.pages ? `Excel · ${a.pages} sheets` : "Excel";
+  if (a.kind === "pptx") return a.pages ? `PowerPoint · ${a.pages} slides` : "PowerPoint";
   if (a.kind === "text") return `${a.lines.toLocaleString()} lines`;
   return formatSize(a.size);
 }

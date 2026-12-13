@@ -14,7 +14,6 @@ from familiar.tools.shell import (
     egress_reason,
     ends_familiar,
     find_bash,
-    leaves_workspace,
     make_bash_tool,
     names_protected_path,
     null_redirects,
@@ -124,14 +123,13 @@ def test_streams_output(project):
 
 @pytest.mark.parametrize("command", ["cd ~ && pytest", "cd .. && ls", "cd /tmp", "cd sub/../.. ; ls"])
 def test_cd_outside_workspace_is_blocked(project, command):
-    assert leaves_workspace(command, project) is not None
     with pytest.raises(ToolError, match="leaves the working directory"):
         bash(project).call({"command": command})
 
 
 def test_cd_inside_workspace_is_allowed(project):
     (project / "sub").mkdir()
-    assert leaves_workspace("cd sub && ls && cd ..", project) is None
+    assert "[exit code 0]" in bash(project).call({"command": "cd sub && ls && cd .."})
     assert "[exit code 0]" in bash(project).call({"command": "cd sub && pwd"})
 
 

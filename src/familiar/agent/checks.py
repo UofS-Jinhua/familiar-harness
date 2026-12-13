@@ -27,7 +27,8 @@ without the pipes and echoes around it), with the outcome of its latest run:
   code a task changed (from the configuration files, and only the tools that are installed), and
   ``linted`` says whether one ran after the latest change to code (the lint gate, docs/harness-plan.md H6).
 
-Which commands count is a heuristic over the command's words; it never runs anything to decide.
+Which commands count is a heuristic over the command's words (and, for a script in ``./tmp``, over its text:
+``web_probe``); it never runs anything to decide.
 """
 
 import json
@@ -44,6 +45,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Self
+from urllib.parse import urlsplit
 
 from familiar.agent.baseline import Baseline, Unavailable
 from familiar.config import env
@@ -70,7 +72,9 @@ SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts")
 RUNNERS = {"pytest", "vitest", "jest", "mocha", "tsc", "eslint", "ruff", "mypy", "pyright", "playwright", "unittest"}
 PACKAGE_MANAGERS = {"npm", "pnpm", "yarn", "bun"}
 QUIET_FLAGS = {"--silent", "-s", "--quiet", "-q", "--no-color"}
-PACKAGE_SCRIPTS = re.compile(r"^(test|build|lint|check|typecheck|type-check|verify|e2e)([:-].*)?$")
+# `smoke`: measured on a palace run (H49), `npm run smoke 2>&1 | tail -20` was no check, so neither the stall rule
+# nor the rerun of a hidden outcome saw it fail 16 times; the model read tail's exit code 0 every time.
+PACKAGE_SCRIPTS = re.compile(r"^(test|build|lint|check|typecheck|type-check|verify|e2e|smoke)([:-].*)?$")
 TOOLCHAINS = {"cargo": {"test", "build", "check", "clippy"}, "go": {"test", "build", "vet"},
               "make": {"test", "check"}, "dotnet": {"test", "build"}}
 ECHOED_STATUS = re.compile(r"\$\{?(PIPESTATUS|\?)")
@@ -86,6 +90,7 @@ CODE_SUFFIXES = (*PYTHON_CODE, *WEB_CODE, ".rs", ".go", ".java", ".kt", ".c", ".
 NOT_FOUND = 127  # the shell's exit code for a command that does not exist: nothing was checked
 MISSING = "the command does not exist here"  # why run_now did not run a check (H25)
 MAX_RERUNS = 5
+MAX_FAILED_RERUNS = 10  # at finish, of the shell checks whose latest run failed, before the MAX_RERUNS others
 RERUN_TIMEOUT = 180  # seconds per check when the program runs it again for the reviewer
 RERUN_OUTPUT_CHARS = 2500
 REFRESH_SECONDS = 300  # all of finish's reruns together; what does not fit stays stale
@@ -101,8 +106,9 @@ NOT_RUN_NOTE = ("\n[note: `{check}` ran no test: {reason}. It is not logged as a
 REPORTING_FLAGS = {"-v", "-vv", "-vvv", "-q", "-qq", "-s", "-x", "-b", "--verbose", "--quiet", "--exitfirst",
                    "--failfast", "--buffer", "--no-header", "--noinput", "--no-input", "--color", "--tb",
                    "--verbosity", "--parallel", "-n", "--durations", "--timing", "-ra", "-rA", "-rf", "-rfE",
-                   "--no-cov", "--capture"}
-FLAG_VALUES = {"-v": r"\d+", "--verbosity": r"\d+", "--parallel": r"\d+|auto", "-n": r"\d+|auto|logical",
+                   "--no-cov", "--capture", "--showlocals", "-p"}
+FLAG_VALUES = {"-p": r"no:\w+",  # pytest without one of its plugins (`-p no:cacheprovider`)
+               "-v": r"\d+", "--verbosity": r"\d+", "--parallel": r"\d+|auto", "-n": r"\d+|auto|logical",
                "--tb": r"auto|long|short|line|native|no", "--durations": r"\d+", "--color": r"yes|no|auto",
                "--capture": r"no|fd|sys|tee-sys"}
 # The tests a run reports as failing: unittest and Django (``FAIL: test_x (app.tests.T)``), pytest's short
@@ -241,6 +247,7 @@ class Check:
     target: str = ""  # RunTests without a command: the target it ran (the command is the detected one)
     writes: int = 0  # the task's count of file writes when it ran: a later write makes the result stale
     by: str = "author"  # "program" when the harness ran it again (``refresh``, ``rerun``)
+    replaced_by: str = ""  # a failed page check: the author's later pass on its page and files (``superseded``)
     output: str = ""  # that rerun's output, as the reviewer is shown it
     # A check that is a tool call, not a shell command (ViewPage with an ``expect``): the arguments to call
     # the tool with again. ``command`` is then a name for it, not something to run.
@@ -504,6 +511,25 @@ def _connection_refused(command: str, output: str, code: int | None) -> bool:
     return uses_curl and code == 7
 
 
+def page_of(args: dict) -> str:
+    """The page a ViewPage call opened, as two spellings of it compare, lower case.
+
+    A file is its file name: ``report.html``, ``./report.html`` and ``file:///.../report.html`` are one page,
+    and ``http://127.0.0.1:8021/report.html`` too, since ViewPage serves a project file from its folder. A served
+    page is its path, with a hash route (``#/menu``) as part of it: ``/login``, ``/admin/orders`` and ``/#/menu``
+    are pages of their own, and only the root (``http://localhost:5173/``) is ``index.html``.
+    """
+    url = str(args.get("url") or "").strip()
+    if re.match(r"(?i)https?://", url):
+        parts = urlsplit(url)
+        path = parts.path.lstrip("/")
+        path = path + "index.html" if not path or path.endswith("/") else path
+        route = parts.fragment if parts.fragment.startswith("/") else ""
+        return (path + ("#" + route if route else "")).lower()
+    path = re.sub(r"(?i)^file:/*", "", url.split("#", 1)[0].split("?", 1)[0]).replace("\\", "/").rstrip("/")
+    return (path.rsplit("/", 1)[-1] or "index.html").lower()
+
+
 def page_check(args: dict) -> str | None:
     """The name of the check a ViewPage call makes, or ``None`` when it only looks (docs/harness-plan.md H14b).
 
@@ -586,6 +612,38 @@ def _is_check(words: list[str]) -> bool:
     return bool(rest) and rest[0] in TOOLCHAINS.get(name, ())
 
 
+NETWORK_CALL = re.compile(r"\b(?:urllib|requests|httpx|aiohttp|yfinance|axios|undici)\b|\bhttp\.client\b|\bfetch\(|"
+                          r"""['"](?:node:)?https?['"]""")
+WEB_ADDRESS = re.compile(r"https?://(?!localhost\b|127\.|0\.0\.0\.0|(?:www\.)?w3\.org\b)[\w-]+(?:\.[\w-]+)+")
+MAX_PROBE_BYTES = 200_000
+
+
+def web_probe(check: str, root: Path) -> bool:
+    """Whether *check* runs a script in ``./tmp`` that fetches from the web: it looks something up, as a ``curl`` of
+    the same page does, and how that turns out says nothing about the files.
+
+    Measured on a stock-analysis run (2026-12-10): 12 of the 18 ``tmp`` scripts logged as checks tried one site
+    after another; one that failed and was left behind made a finished task ``failing``. Not a script that opens a local
+    page, nor one outside ``./tmp``: the project's own program that downloads its data is the work itself.
+    """
+    for group in shell_commands(check):
+        words = _words(group)
+        if not words or command_name([Word(words[0], words[0])]) not in INTERPRETERS:
+            continue
+        script = next((w for w in words[1:] if not w.startswith("-")), "")
+        path = (root / script).resolve()
+        if not script.endswith(SCRIPT_SUFFIXES) or not path.is_relative_to((root / "tmp").resolve()):
+            continue
+        try:
+            with path.open("rb") as source:
+                text = source.read(MAX_PROBE_BYTES).decode("utf-8", "replace")
+        except OSError:
+            continue
+        if NETWORK_CALL.search(text) and WEB_ADDRESS.search(text):
+            return True
+    return False
+
+
 def check_of(command: str) -> str | None:
     """The check *command* runs, as a command of its own (the ``cd`` before it kept), or ``None``."""
     found = _find_check(command)
@@ -641,6 +699,45 @@ def covers(ran: str, wanted: str, root: str | Path | None = None) -> bool:
     if want == ["viewpage"]:
         return have[0] == "viewpage"
     return have == want or (want[:len(have)] == have and "&&" not in want[len(have):])
+
+
+def not_a_page(check: str, root: str | Path) -> str:
+    """Why a plan step's ``ViewPage ...`` check names no page, or ``""`` (H48).
+
+    A page check is matched by its page: a passing ViewPage call with ``expect`` on that URL or file covers it
+    (``canonical``), and bare ``ViewPage`` is covered by any. Measured on the H48 runs and earlier ones: most page
+    checks were sentences (`ViewPage 截图全貌，中轴对称、间距合理`, `ViewPage eval fps >= 30`, `ViewPage on
+    http://localhost:5173/ with an fps eval ...`): no call could ever cover them, and the program said a page
+    check that clicks is the model's to run.
+    """
+    words = check.split()
+    if words[0] != "ViewPage":
+        return f"`{words[0]}` is not `ViewPage`"
+    if len(words) == 1:
+        return ""
+    page = words[1]
+    if "://" in page or page.split(":")[0].split("/")[0] in ("localhost", "127.0.0.1"):
+        return ""
+    if re.fullmatch(r"[\w.\\/-]+\.html?", page) or (Path(root) / page).is_file():
+        return ""
+    return (f"`{page}` is no page. A page check is `ViewPage <url or file>` (`ViewPage http://localhost:5173/`), "
+            "and a ViewPage call on that page with `expect` that passes proves it")
+
+
+def shared_checks(steps: list, root: str | Path | None = None) -> dict[int, list[int]]:
+    """The steps whose check another step names too (``canonical``), each with all the steps naming it (H48).
+
+    One passing run of such a check cannot tell the steps apart, so it completes none of them. Measured on
+    the H48 runs: five of seven steps named `npm run build`; it ticked each step as soon as it became current,
+    one step after the one before, and at finish four open steps at once. Bare ``ViewPage`` is no check of its
+    own (any page check covers it) and is not counted.
+    """
+    groups: dict[str, list[int]] = {}
+    for step in steps:
+        key = canonical(step.check, root) if step.check and step.check.strip() else ""
+        if key and key != "viewpage":
+            groups.setdefault(key, []).append(step.id)
+    return {sid: ids for ids in groups.values() if len(ids) > 1 for sid in ids}
 
 
 @dataclass
@@ -883,6 +980,42 @@ def failed_tests(output: str) -> frozenset[str]:
     if summaries:
         output = output[summaries[-1].end():]
     return frozenset(next(g for g in match if g) for match in FAILED_TEST.findall(output))
+
+
+# Lines that say what a run failed over, whatever wrote them, and lines of a stack or a runtime that do not.
+FAILURE_LINE = re.compile(r"\b(?:fail(?:s|ed|ure)?|err(?:or)?|problem|broken|mismatch|not ok)\b|(?:Error|Exception)\b"
+                          r"|!==?|[\u2717\u2718\u2716\u274c]|\u5931\u8d25|\u9519\u8bef|\u5f02\u5e38|\u4e0d\u901a\u8fc7", re.IGNORECASE)
+# A run that stopped before it checked anything: a syntax, import or load error, a test file pytest could not collect.
+CRASH_LINE = re.compile(r"\b(?:SyntaxError|IndentationError|TabError|ImportError|ModuleNotFoundError|ReferenceError"
+                        r"|ERR_MODULE_NOT_FOUND|Cannot find module|ERROR collecting|errors? during collection)\b")
+# ...unless it also reports a check that failed: a failed test, a FAIL line of a script, a failed assertion.
+CHECKED_LINE = re.compile(r"^\s*(?:FAILED|FAIL|not ok)\b|AssertionError|\bassert(?:ion)? ", re.MULTILINE)
+
+
+def crashed(output: str) -> bool:
+    """Whether a failed run stopped before it checked anything (``CRASH_LINE``, and no ``CHECKED_LINE``)."""
+    return bool(CRASH_LINE.search(output)) and not CHECKED_LINE.search(output)
+
+
+# Case matters: a stack frame is "at foo (...)", a message may begin "At least 5 bars expected".
+STACK_LINE = re.compile(r"at |File \"|During handling|The above exception|Node\.js v|node:internal|raise |triggerUncaught")
+# A line that reports a pass, unless it also says what failed ("Passed 3/10, failed 7").
+PASS_LINE = re.compile(r"[\u2713\u2714\u221a\u2705]|(?:ok|pass(?:ed)?)\b", re.IGNORECASE)
+
+
+def failed_over(output: str) -> frozenset[str]:
+    """What a failed run failed over, to tell it from the run before: the failing tests it names (``failed_tests``),
+    else the lines that say what is wrong (``FAILURE_LINE``), else its last lines -- without numbers, which jitter
+    from run to run of one failure.
+    """
+    tests = failed_tests(output)
+    if tests:
+        return tests
+    text = re.sub(r"\x1b\[[0-9;]*m", "", TOOL_EXIT.sub("", output))
+    lines = [line.strip() for line in text.splitlines() if line.strip() and not STACK_LINE.match(line.strip())
+             and not (PASS_LINE.match(line.strip()) and not FAILURE_LINE.search(line))]
+    said = [line for line in lines if FAILURE_LINE.search(line)] or lines[-5:]
+    return frozenset(re.sub(r"\b[0-9a-f]{7,}\b|-?\d+(?:\.\d+)?", "#", line)[:200] for line in said)
 
 
 # A reason that says the machine, not the code, is at fault: a warning turned into an error (a deprecation on a
@@ -1297,7 +1430,8 @@ class CheckLog:
             found = [_Found(command or ("RunTests " + target).strip(), True)]
         elif tool == "Bash":
             command = str(args.get("command") or "")
-            found = _find_checks(command)
+            found = [f for f in _find_checks(command) if ws is None or f.key in self.declared
+                     or not web_probe(f.key, ws.root)]
             # A command the plan names as a step's check is one by that, whatever it runs (`python -c ...`).
             if not found and " ".join(command.split()) in self.declared:
                 found = [_Found(" ".join(command.split()), True)]
@@ -1428,6 +1562,12 @@ class CheckLog:
         check = Check(key, passed=first == PAGE_PASSED, exit_code=0 if first == PAGE_PASSED else 1,
                       runs=earlier.runs + 1 if earlier else 1, writes=self.writes, args=dict(args))
         self._checks[key] = check
+        if check.passed:  # the author's pass on these files replaces its failures on the page (``superseded``)
+            page = page_of(check.args)
+            for old in self._checks.values():
+                if (old.args is not None and old.passed is False and old.writes == check.writes
+                        and page_of(old.args) == page):
+                    old.replaced_by = key
         return check
 
     def unresolved(self) -> list[Check]:
@@ -1452,17 +1592,34 @@ class CheckLog:
         """
         if check.passed is not False:
             return False
-        if check.preexisting:
+        if check.preexisting or self.superseded(check):
             return True
         if check.args is not None:
             served = str((check.args or {}).get("url") or "").lower().startswith(("http://", "https://"))
             return self.stale(check) or (check.by == "program" and served)
         return bool(check.unrepeatable_reason) and (self.stale(check) or check.by == "program")
 
+    def superseded(self, check: Check) -> bool:
+        """A failed page check after which another page check on the same page passed, on the same files.
+
+        A page check is named by the expressions it evaluates, so one whose script or expected value the model
+        rewrote is a check of its own, and the first one keeps its failure: measured on a data-analysis run,
+        three such checks, each followed by a passing one on the same chart (an expected value guessed wrong,
+        then a script with the value seen), made a task whose answers were all right ``failing``. Only the
+        author's pass, made after the failure and with no file written in between (the model saw the failure
+        and rewrote the check, not the page), and marked when it happens (``Check.replaced_by``): the pass may be
+        run again on later files, and the failure stays replaced. The program's own runs at finish never replace
+        a failure, and a failure run again keeps its new result. A failure the later check does not cover is let
+        go as well: the verdict is ``unverified`` then, never ``verified``.
+        """
+        return check.args is not None and check.passed is False and bool(check.replaced_by)
+
     def unrepeatable_reason(self, check: Check) -> str:
         """Why *check* could not be repeated on the current files, or ``""``."""
         if check.unrepeatable_reason:
             return check.unrepeatable_reason
+        if check.args is not None and self.superseded(check):
+            return "a later check on the same page passed"
         if check.args is not None and self.unrepeatable(check):
             return ("page could not be reopened after later file changes" if self.stale(check)
                     else "served page replay may hit state from an earlier run")
@@ -1769,6 +1926,7 @@ class CheckLog:
             return False
         check.passed, check.exit_code = first == PAGE_PASSED, 0 if first == PAGE_PASSED else 1
         check.runs, check.writes, check.by = check.runs + 1, self.writes, "program"
+        check.replaced_by = ""  # failed again on the files as they are now, or passed: either way its own result
         said = "PASSED" if check.passed else "FAILED"
         body = output.lstrip().split("\n", 1)[-1].strip()
         check.output = f"$ {check.command}\n[{said}]\n{truncate_middle(body, RERUN_OUTPUT_CHARS) or '(no output)'}"
@@ -1780,21 +1938,26 @@ class CheckLog:
 
         *first*: the checks of the plan's steps. When more are due than are run, those are run before others.
 
-        Each is a command the author ran itself, so it has been through the command guard. The latest
-        ``MAX_RERUNS`` of them, each within ``RERUN_TIMEOUT`` and all within ``REFRESH_SECONDS``; the rest
-        stay as they were. A stale failure is run as well: the author may have fixed it since, and asking
-        it to run the check costs a step. So is a check whose outcome a pipe or a `|| true` hid, stale or
-        not: measured on a cloud model, 9 of 10 tasks left unverified were left so by one of those
-        (`ruff check . || true`, `pytest -q | tail -2; echo ...`), and run plainly it has an answer. A check
-        that failed on the files as they are is not run again (nothing changed). Returns the checks it ran.
+        Each is a command the author ran itself, so it has been through the command guard. The shell checks that
+        failed (``MAX_FAILED_RERUNS``), since a failure left as it was makes the task ``failing``: measured on a
+        restaurant run, two old ones lost their place to 16 later page checks, one long fixed, the other's test
+        deleted. Then the latest ``MAX_RERUNS`` of the others. Each within ``RERUN_TIMEOUT`` and all within
+        ``REFRESH_SECONDS``; the rest stay as they were. A stale failure is run as well: the author may have
+        fixed it since, and asking it to run the check costs a step. So is a check whose outcome a pipe or a
+        `|| true` hid, stale or not: measured on a cloud model, 9 of 10 tasks left unverified were left so by
+        one of those (`ruff check . || true`, `pytest -q | tail -2; echo ...`), and run plainly it has an
+        answer. A check that failed on the files as they are is not run again (nothing changed). Returns the
+        checks it ran.
         """
         if not self.enabled:
             return []
         failing = {c.command for c in self.unresolved()}
-        due = [c for c in self._checks.values() if c.passed is None or self.stale(c)]
+        due = [c for c in self._checks.values() if (c.passed is None or self.stale(c)) and not self.superseded(c)]
+        failed = [c for c in due if c.passed is False and c.args is None]
+        due = [c for c in due if c.passed is not False or c.args is not None]
         if len(due) > MAX_RERUNS and first:  # stable: the plan's checks last, so the cut keeps them
             due.sort(key=lambda c: any(covers(self.spelled(c), wanted, ws.root) for wanted in first))
-        due = due[-MAX_RERUNS:]
+        due = failed[-MAX_FAILED_RERUNS:] + due[-MAX_RERUNS:]
         ran, deadline = [], time.monotonic() + REFRESH_SECONDS
         for check in due:
             left = deadline - time.monotonic()

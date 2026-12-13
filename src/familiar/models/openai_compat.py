@@ -152,6 +152,41 @@ def is_deepseek(base_url: str) -> bool:
     return "api.deepseek.com" in base_url
 
 
+# Qwen4's template writes every earlier reply as `<think>...</think>` and, unlike Qwen3's, keeps the thinking by
+# default (``preserve_thinking``). One sent without it reads as a reply that did not think.
+KEEPS_THINKING = re.compile(r"qwen[-_ ]?4(?![\d.])", re.IGNORECASE)
+
+
+def sends_thinking(model: ModelSpec, provider: Provider) -> bool:
+    """Whether earlier replies go back to *model* with the thinking they were written with.
+
+    DeepSeek always, as it requires it; else the model's own ``send_thinking``, and by default Qwen4. Measured on
+    Qwen4 35B-A3B: without it 78-97% of an agent's steps did not think at all, though it ran at ``xhigh``; with it 8%.
+    """
+    if is_deepseek(provider.base_url):
+        return True
+    return bool(KEEPS_THINKING.search(model.model_id)) if model.send_thinking is None else model.send_thinking
+
+
+# The longest thinking, in tokens, sent back to a model that does not require it, and the part of the window it may take
+# at most (a sub-agent's is far smaller). Measured on a voxel-palace run that kept all of it: three replies thought for
+# 19,000 to 32,000 tokens, over half of what filled its first long session in 40 steps. At 4,000, plans that were
+# thought out and not yet written down were lost, and thought out again.
+MAX_SENT_THINKING = 16_000
+SENT_THINKING_SHARE = 16
+
+
+def _too_long(thinking: str, limit: int) -> bool:
+    """Whether *thinking* is over *limit* tokens: about 3 characters a token (measured), 1.15 for Chinese.
+
+    Read from the text alone, so a reply is sent the same way in every request and the prefix stays cached.
+    """
+    if len(thinking) <= limit:
+        return False
+    cjk = sum("\u2e80" <= c <= "\u9fff" or "\uff00" <= c <= "\uffef" for c in thinking)
+    return cjk / 1.15 + (len(thinking) - cjk) / 3 > limit
+
+
 def _text_only(content: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
     """Replace image parts with a note; a content list that is all text becomes one string."""
     parts = [p if p.get("type") != "image_url" else {"type": "text", "text": IMAGE_OMITTED} for p in content]
@@ -161,7 +196,7 @@ def _text_only(content: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
 
 
 def adapt_messages(messages: list[dict[str, Any]], vision: bool, gemini: bool,
-                   reasoning: bool = False) -> list[dict[str, Any]]:
+                   reasoning: bool = False, longest: int = 0) -> list[dict[str, Any]]:
     """Fit a conversation to one model; the stored conversation itself is never changed.
 
     - Models without vision get a note in place of each image, so a conversation
@@ -169,9 +204,10 @@ def adapt_messages(messages: list[dict[str, Any]], vision: bool, gemini: bool,
     - Tool calls carry ``extra_content`` only for Gemini, which needs a thought
       signature on the first call of each turn; other servers may reject the field.
     - Assistant messages keep their ``reasoning_content`` only when *reasoning* is set
-      (DeepSeek, which answers 400 to a request with tools that leaves it out, and then
-      gets ``""`` for replies written without thinking or by another model). Everywhere
-      else it is dropped, so a local server sees the same prefix as if it were never stored.
+      (``sends_thinking``: Qwen4, and DeepSeek, which answers 400 to a request with tools
+      that leaves it out, and then gets ``""`` for replies written without thinking or by
+      another model). Thinking over *longest* tokens is left out (0: none is). Everywhere
+      else it is dropped, so the server sees the same prefix as if it were never stored.
     """
     adapted = []
     for message in messages:
@@ -180,7 +216,8 @@ def adapt_messages(messages: list[dict[str, Any]], vision: bool, gemini: bool,
             message = {**message, "content": _text_only(content)}
         if message.get("role") == "assistant":
             if reasoning:
-                message = {**message, "reasoning_content": message.get("reasoning_content") or ""}
+                thinking = message.get("reasoning_content") or ""
+                message = {**message, "reasoning_content": "" if longest and _too_long(thinking, longest) else thinking}
             elif "reasoning_content" in message:
                 message = {k: v for k, v in message.items() if k != "reasoning_content"}
         calls = message.get("tool_calls")
@@ -246,11 +283,12 @@ def _raise_for_error(status: int, body: str) -> None:
 
 
 class OpenAICompatClient:
-    """Chat client bound to one model on one provider."""
+    """Chat client bound to one model on one provider; *window*: the context its user may fill, if not the model's."""
 
-    def __init__(self, provider: Provider, model: ModelSpec):
+    def __init__(self, provider: Provider, model: ModelSpec, window: int = 0):
         self.provider = provider
         self.model = model
+        self.window = window or model.context_length
         self._http = httpx.Client(timeout=httpx.Timeout(provider.timeout, connect=15.0))
 
     def close(self) -> None:
@@ -280,7 +318,9 @@ class OpenAICompatClient:
         payload: dict[str, Any] = {
             "model": self.model.model_id,
             "messages": adapt_messages(messages, self.model.vision, is_gemini(self.provider.base_url),
-                                       reasoning=is_deepseek(self.provider.base_url)),
+                                       reasoning=sends_thinking(self.model, self.provider),
+                                       longest=0 if is_deepseek(self.provider.base_url)
+                                       else min(MAX_SENT_THINKING, self.window // SENT_THINKING_SHARE)),
             "stream": True,
             "stream_options": {"include_usage": True},
         }

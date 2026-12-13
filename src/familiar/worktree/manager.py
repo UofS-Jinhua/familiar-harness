@@ -155,6 +155,7 @@ class RepoStatus:
     branch: str | None
     dirty_files: int
     pending: list[BranchSummary]
+    branches: list[str] = field(default_factory=list)  # every local branch, for the branch picker
 
 
 def _lock(repo: Path):
@@ -206,26 +207,45 @@ def copy_uncommitted(repo: Path, destination: Path) -> None:
             shutil.copy2(source, target)
 
 
+def _records(repo: Path, pattern: str) -> dict[str, dict[str, str]]:
+    """Branch → its ``la-`` keys in git config (base, start, baseline, subdir), for the branches *pattern* matches."""
+    result = git.git("config", "--get-regexp", rf"^branch\.{pattern}\.la-", cwd=repo, check=False)
+    records: dict[str, dict[str, str]] = {}
+    for line in result.stdout.splitlines():
+        key, _, value = line.partition(" ")
+        branch, _, name = key.removeprefix("branch.").rpartition(".la-")
+        records.setdefault(branch, {})[name] = value
+    return records
+
+
+def _worktree(repo: Path, branch: str, values: dict[str, str]) -> ChatWorktree | None:
+    if not {"base", "start", "baseline"} <= values.keys():
+        return None
+    return ChatWorktree(repo, branch[len(BRANCH_PREFIX):], branch, values["base"], values["start"],
+                        values["baseline"], values.get("subdir", ""))
+
+
 def load(repo: Path, chat_id: str) -> ChatWorktree | None:
     """The chat's worktree record, read back from git config, or ``None``."""
     branch = branch_name(chat_id)
     if not git.branch_exists(repo, branch):
         return None
-    result = git.git("config", "--get-regexp", rf"^branch\.{re.escape(branch)}\.la-", cwd=repo, check=False)
-    values: dict[str, str] = {}
-    for line in result.stdout.splitlines():
-        key, _, value = line.partition(" ")
-        values[key.rsplit(".la-", 1)[-1]] = value
-    if not {"base", "start", "baseline"} <= values.keys():
-        return None
-    return ChatWorktree(repo, chat_id, branch, values["base"], values["start"], values["baseline"],
-                        values.get("subdir", ""))
+    return _worktree(repo, branch, _records(repo, re.escape(branch)).get(branch, {}))
 
 
-def pending(repo: Path) -> list[ChatWorktree]:
-    """Every chat branch in *repo* that has not been merged or discarded."""
-    names = git.out("for-each-ref", "--format=%(refname:short)", f"refs/heads/{BRANCH_PREFIX}", cwd=repo)
-    found = [load(repo, name[len(BRANCH_PREFIX):]) for name in names.splitlines() if name]
+def pending(repo: Path, branches: list[str] | None = None) -> list[ChatWorktree]:
+    """Every chat branch in *repo* that has not been merged or discarded.
+
+    *branches*: the repository's local branches when the caller has them already. The chat branches' records
+    come from one ``git config`` for all of them (it was two git processes per branch: measured on Windows, a
+    status refresh with three chat branches started 21 git processes).
+    """
+    if branches is None:
+        branches = git.out("for-each-ref", "--format=%(refname:short)", f"refs/heads/{BRANCH_PREFIX}",
+                           cwd=repo).splitlines()
+    names = [name for name in branches if name.startswith(BRANCH_PREFIX)]
+    records = _records(repo, re.escape(BRANCH_PREFIX) + ".*") if names else {}
+    found = [_worktree(repo, name, records.get(name, {})) for name in names]
     return [wt for wt in found if wt is not None]
 
 
@@ -583,10 +603,11 @@ def repo_status(work_dir: str | Path) -> RepoStatus:
     if repo is None:
         return RepoStatus(None, None, 0, [])
     dirty = len(git.status_entries(repo, untracked="normal"))
+    branches, head = git.branches_and_head(repo)  # no branch yet: no commits, so no chat branch either
     summaries = []
-    for wt in pending(repo) if git.has_commits(repo) else []:
+    for wt in pending(repo, branches):
         count = git.out("rev-list", "--count", f"{wt.baseline}..{wt.branch}", cwd=repo)
         files = git.out("diff", "--name-only", wt.baseline, wt.branch, cwd=repo).splitlines()
         summaries.append(BranchSummary(wt.chat_id, wt.branch, wt.base, int(count or 0), len(files),
                                        (wt.path / ".git").exists()))
-    return RepoStatus(repo, git.current_branch(repo), dirty, summaries)
+    return RepoStatus(repo, head, dirty, summaries, branches)

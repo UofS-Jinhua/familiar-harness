@@ -2,9 +2,11 @@
 
 import difflib
 import re
+from collections import Counter
 from pathlib import Path
 
-from familiar.attachments import IMAGE_TYPES, MAX_IMAGE_BYTES, data_url, docx_text, pdf_text, render_pdf_page
+from familiar.attachments import (IMAGE_TYPES, MAX_IMAGE_BYTES, PPTX_SUFFIXES, XLSX_SUFFIXES, data_url, docx_text,
+                                  pdf_text, pptx_text, render_pdf_page, xlsx_text)
 from familiar.tools.base import Tool, ToolError, ToolOutput
 from familiar.tools.workspace import Workspace, decode, is_binary
 
@@ -12,6 +14,7 @@ MAX_READ_LINES = 2000
 DEFAULT_READ_LINES = 400
 MAX_LINE_CHARS = 2000
 MAX_LISTING = 200
+LEGACY_OFFICE = {".doc": ".docx", ".xls": ".xlsx", ".ppt": ".pptx"}
 _LINE_PREFIX = re.compile(r"^\s*\d+\t", re.MULTILINE)
 
 
@@ -61,18 +64,71 @@ def _line_of(text: str, index: int) -> int:
     return text.count("\n", 0, index) + 1
 
 
+CLOSEST_CANDIDATES = 20  # windows that get difflib's exact ratio (fs._closest_block)
+
+
 def _closest_block(text: str, old: str) -> str:
-    """Describe the region of *text* most similar to *old*, to help the model retry."""
+    """Describe the region of *text* most similar to *old*, to help the model retry.
+
+    The ratio of every window took 8 s for a 41-line *old* in a 2,500-line file. Windows are ranked first by
+    the lines they share with *old* (whitespace ignored, a line weighed by how rare it is in *text*, so a
+    shared ``}`` counts for little), plus a vote from each shared line for the start that puts it where it
+    stands in *old*: without the vote, every window covering an unchanged first half scores the same and the
+    earliest 20 win. Only the best few get the exact ratio. When that finds nothing (an *old* whose one
+    unchanged line is a common ``else:`` ranks its own place below windows with two of them), or when lines
+    cannot tell windows apart (an *old* of three lines or fewer, or no line in common), difflib's cheap upper
+    bound ranks them instead.
+    """
     lines = text.split("\n")
     size = max(1, old.count("\n") + 1)
     if len(lines) > 5000:
         return ""
-    best, best_start = 0.0, 0
     target = old.strip()
-    for start in range(0, max(1, len(lines) - size + 1)):
-        ratio = difflib.SequenceMatcher(None, "\n".join(lines[start:start + size]).strip(), target).ratio()
-        if ratio > best:
-            best, best_start = ratio, start
+    starts = range(0, max(1, len(lines) - size + 1))
+    matcher = difflib.SequenceMatcher(None)
+    matcher.set_seq2(target)  # its index is built once, not once per window
+
+    def window(start: int) -> str:
+        return "\n".join(lines[start:start + size]).strip()
+
+    def closest(score: list[float]) -> tuple[float, int]:
+        candidates = sorted(starts, key=lambda start: (-score[start], start))[:CLOSEST_CANDIDATES]
+        best, best_start = 0.0, 0
+        for start in sorted(candidates):  # the earliest of equal ratios, as when every window was scored
+            matcher.set_seq1(window(start))
+            ratio = matcher.ratio()
+            if ratio > best:
+                best, best_start = ratio, start
+        return best, best_start
+
+    def upper_bounds() -> list[float]:
+        bounds = []
+        for start in starts:
+            matcher.set_seq1(window(start))
+            bounds.append(matcher.quick_ratio())
+        return bounds
+
+    keys = ["".join(line.split()) for line in lines]
+    wanted = {"".join(line.split()) for line in old.split("\n")} - {""}
+    counts = Counter(keys)
+    sums = [0.0]
+    for key in keys:
+        sums.append(sums[-1] + (1 / counts[key] if key in wanted else 0.0))
+    score = [sums[min(len(lines), start + size)] - sums[start] for start in starts]
+    if size > 3 and max(score) > 0:
+        where: dict[str, list[int]] = {}
+        for index, key in enumerate(keys):
+            if key in wanted:
+                where.setdefault(key, []).append(index)
+        for offset, line in enumerate(old.split("\n")):
+            key = "".join(line.split())
+            for index in where.get(key, ()):
+                score[min(max(index - offset, 0), len(score) - 1)] += 1 / counts[key]
+        best, best_start = closest(score)
+        if best < 0.5:
+            best, best_start = closest(upper_bounds())
+    else:
+        best, best_start = closest(upper_bounds())
     if best < 0.5:
         return ""
     block = _numbered(lines[best_start:best_start + size], best_start + 1)
@@ -161,6 +217,19 @@ def make_fs_tools(ws: Workspace, writable_dirs: tuple[str, ...] = ()) -> list[To
             return page(path, text, start_line, max_lines, f"; text extracted from a {count}-page PDF")
         if suffix == ".docx":
             return read_docx(path, data, start_line, max_lines, page_number)
+        if suffix in XLSX_SUFFIXES:
+            try:
+                text, sheets = xlsx_text(path)
+            except ValueError as e:
+                raise ToolError(str(e)) from None
+            except Exception as e:
+                raise ToolError(f"could not read {ws.display(path)}: {e}") from None
+            return page(path, text, start_line, max_lines, f"; cells of an Excel workbook with {sheets} sheet(s)")
+        if suffix in PPTX_SUFFIXES:
+            return read_pptx(path, data, start_line, max_lines, page_number, pages)
+        if suffix in LEGACY_OFFICE and is_binary(data):
+            return (f"{ws.display(path)} is an old binary Office file ({suffix}), which cannot be read; "
+                    f"saved as {LEGACY_OFFICE[suffix]} it could be.")
         if is_binary(data):
             return f"{ws.display(path)} is a binary file ({len(data)} bytes) and cannot be shown as text."
         text, encoding = decode(data)
@@ -185,6 +254,29 @@ def make_fs_tools(ws: Workspace, writable_dirs: tuple[str, ...] = ()) -> list[To
         note = f"; text of a Word document with {images} image(s)" if images else "; text of a Word document"
         return page(path, text, start_line, max_lines, note)
 
+    def read_pptx(path: Path, data: bytes, start_line: int, max_lines: int, image_number: int,
+                  slides_wanted: str = "") -> str | ToolOutput:
+        from familiar import pptxtext
+
+        try:
+            if image_number:  # the Nth picture, as its [image N: …] marker numbers it
+                picture, mime, count = pptxtext.image(data, image_number)
+                if len(picture) > MAX_IMAGE_BYTES:
+                    return f"image {image_number} of {ws.display(path)} is {len(picture):,} bytes, too large to show."
+                return ToolOutput(f"{ws.display(path)} image {image_number} of {count} "
+                                  f"(omit page_number for the text).", [data_url(picture, mime)])
+            text, slides, images = pptx_text(path)
+        except ValueError as e:
+            raise ToolError(str(e)) from None
+        except Exception as e:
+            raise ToolError(f"could not read {ws.display(path)}: {e}") from None
+        if str(slides_wanted).strip():  # the text of the slides a citation names
+            from familiar.agent.research import page_range
+
+            start_line, max_lines = page_range(text, str(slides_wanted))
+        pictures = f" and {images} image(s)" if images else ""
+        return page(path, text, start_line, max_lines, f"; text of a PowerPoint deck with {slides} slide(s){pictures}")
+
     def write(file_path: str, content: str) -> str:
         path = _writable(ws, file_path, writable_dirs)
         encoding = "utf-8"
@@ -207,7 +299,7 @@ def make_fs_tools(ws: Workspace, writable_dirs: tuple[str, ...] = ()) -> list[To
     def edit(file_path: str, old_string: str, new_string: str, replace_all: bool = False) -> str:
         _writable(ws, file_path, writable_dirs)
         path = _existing_file(ws, file_path)
-        if path.suffix.lower() in (".pdf", ".docx", *IMAGE_TYPES):
+        if path.suffix.lower() in (".pdf", ".docx", *XLSX_SUFFIXES, *PPTX_SUFFIXES, *IMAGE_TYPES):
             raise ToolError(f"{ws.display(path)} is not a text file; Edit only changes text files.")
         problem = ws.staleness(path)
         if problem:
@@ -262,8 +354,9 @@ def make_fs_tools(ws: Workspace, writable_dirs: tuple[str, ...] = ()) -> list[To
             "Read",
             "Read a text file. Returns lines prefixed with line numbers (number + tab). "
             "Reading a directory lists its entries. Use start_line/max_lines for large files. "
-            "PDFs and Word documents (.docx) are returned as extracted text; images are shown to you if you can "
-            "view images.",
+            "PDFs, Word documents (.docx), Excel workbooks (.xlsx: each sheet as a table with column letters "
+            "and row numbers, then its formulas) and PowerPoint decks (.pptx) are returned as extracted text; "
+            "images are shown to you if you can view images.",
             {
                 "type": "object",
                 "properties": {
@@ -273,12 +366,13 @@ def make_fs_tools(ws: Workspace, writable_dirs: tuple[str, ...] = ()) -> list[To
                     "page_number": {
                         "type": "integer",
                         "description": "PDFs: show this page as an image instead of text, for figures, tables "
-                                       "and formulas. Word documents: show their Nth image.",
+                                       "and formulas. Word documents and PowerPoint decks: show their Nth image.",
                     },
                     "pages": {
                         "type": "string",
                         "description": 'PDFs: the text of these pages only, e.g. "7" or "7-9" (as the '
-                                       "`--- page N ---` markers number them).",
+                                       "`--- page N ---` markers number them). PowerPoint decks: "
+                                       "these slides.",
                     },
                 },
                 "required": ["file_path"],

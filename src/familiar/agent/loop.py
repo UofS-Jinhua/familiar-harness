@@ -39,7 +39,7 @@ from familiar.agent.conversation import Conversation
 from familiar.agent.escapes import TaskStart
 from familiar.agent.checks import (
     MAX_RERUNS, NOT_APPLICABLE, REFRESH_SECONDS, UNVERIFIED, VERIFIED, Check, CheckLog, KeptFiles, covers, hidden_note,
-    rerun_report,
+    not_a_page, rerun_report, shared_checks,
 )
 from familiar.agent.handoff import (
     FAILED, OUT_OF_CONTEXT, STOPPED, accumulate_notes, facts, note_comparison, note_corrections, render_corrections,
@@ -47,7 +47,7 @@ from familiar.agent.handoff import (
 )
 from familiar.agent.rules import (
     EscapeHatches, MemoryCorrections, Rules, RunState, UserHooks, check_only_at_finish, default_rules, enabled,
-    feature, guidance_of, rules_setting,
+    StuckTest, feature, guidance_of, own_script, rules_setting, step_driver_on,
 )
 from familiar.agent.research import (
     MAX_CITATION_FINDINGS, READER_CONTEXT, WRITABLE_DIRS, CitationReport, Page, Reader,
@@ -69,6 +69,7 @@ from familiar.agent.prompts import (
     HANDOFF_PLAN_LINE,
     HANDOFF_REQUEST,
     HANDOFF_REQUEST_SECTIONS,
+    HANDOFF_REQUEST_STUCK,
     WRITE_HANDOFF_REQUEST,
     WRITE_HANDOFF_TEXT_ONLY,
     HANDOFF_TEXT_ONLY,
@@ -78,6 +79,7 @@ from familiar.agent.prompts import (
     HANDOFF_WHY_STALLED,
     HANDOFF_WHY_STEPS,
     HANDOFF_WHY_EXTENSION,
+    HANDOFF_WHY_START_OVER,
     MAX_PROGRESS_CHARS,
     IMPLICIT_FINISH_REFUSED,
     PLAN_ALL_DONE,
@@ -90,6 +92,7 @@ from familiar.agent.prompts import (
     PLAN_TICKED,
     PLAN_CHECK_ALWAYS_PASSES,
     PLAN_CHECK_NOT_A_COMMAND,
+    PLAN_CHECK_SHARED,
     PLAN_REOPENED_UNCHANGED,
     PLAN_UNPROVEN,
     PROGRAM_HIDDEN_FAILED,
@@ -175,6 +178,7 @@ HANDOFF_REQUESTED = "a handoff was requested; writing handoff notes for a fresh 
 STEP_LIMIT_NOTICE = "the step limit was reached; writing notes so this can be continued"
 REWORK_LIMIT_NOTICE = "a step failed its check after two reworks; writing notes so this can be continued"
 STALLED_NOTICE = "the task kept stalling after a reminder; writing notes so this can be continued"
+START_OVER_NOTICE = "the task kept stalling after a reminder; writing notes for a change of course in a fresh session"
 EXTENSION_NOTICE = "the step limit was extended; writing handoff notes for a fresh session"
 BUDGET_NOTICE = "the cost limit was reached; writing notes so this can be continued"
 PROGRESS_WINDOW = 20
@@ -305,8 +309,12 @@ def text_turn(mode: str, finish_reason: str | None, has_text: bool, notes_like: 
 
 
 def _chat_reply(mode: str, finish_reason: str | None) -> bool:
-    """An ordinary chat reply: chat mode, and not cut off (by the output limit or the thinking guard)."""
-    return mode == "chat" and finish_reason not in ("length", "thinking")
+    """A reply that is the answer: chat or ask, and not cut off (by the output limit or the thinking guard).
+
+    Measured in Ask: 11 of 14 tasks wrote the answer as text, were nudged to call finish and wrote it again
+    there, 9% of everything generated.
+    """
+    return mode in ("chat", "ask") and finish_reason not in ("length", "thinking")
 
 
 def skips_finish_gates(mode: str, finish_reason: str | None, citations_pending: bool) -> bool:
@@ -363,7 +371,9 @@ def _wrote_visible_text(conversation: Conversation) -> bool:
 
 def _assistant_message(response: ChatResponse) -> dict[str, Any]:
     message: dict[str, Any] = {"role": "assistant", "content": response.content}
-    if response.reasoning:  # sent back only to DeepSeek, which requires it; see adapt_messages
+    # Sent back only where the model wants it (``sends_thinking``). Not a thought that was cut off, by the guard (it
+    # was going round in circles) or by the output budget: tens of thousands of tokens that led to nothing.
+    if response.reasoning and response.finish_reason not in ("length", "thinking"):
         message["reasoning_content"] = response.reasoning
     if response.tool_calls:
         message["tool_calls"] = [c.to_message() for c in response.tool_calls]
@@ -417,6 +427,7 @@ class Agent:
         mode: str = "code",
         reader: Reader | None = None,
         auto_mode: dict[str, Any] | None = None,
+        ask: bool = False,
         edit_diagnostics: bool = True,
         step_extension: str = "auto",
         step_review: str = "auto",
@@ -433,6 +444,7 @@ class Agent:
         chapter_sessions: bool = DEFAULT_CHAPTER_SESSIONS,
         chapter_review: str = "auto",
         plan_approval: bool = False,
+        step_driver: bool = False,
     ):
         if mode not in MODES:
             raise ValueError(f"mode must be one of {', '.join(MODES)}, not {mode!r}")
@@ -442,6 +454,8 @@ class Agent:
         self._chapters_reviewed: set[tuple[Path, int]] = set()
         self._chapter_revision_step = 0
         self.auto_mode = auto_mode  # how Auto chose the mode (agent/automode.py), reported with task_start
+        self.ask = ask  # an Ask task (agent/chat.py): a read-only Code agent, reported as mode "ask"
+        read_only = read_only or ask
         self.registry = registry
         self.memory = memory
         self.resolved = registry.resolve(role, model)
@@ -452,6 +466,9 @@ class Agent:
         self.effort = select_effort(self.resolved.model, effort, self._thinking_preference)
         self._effort_preference = self.effort
         self.resolved.thinking = self.effort != "off"
+        # A sub-agent gets a smaller window than its model's, so both conversations fit the
+        # server's shared KV pool; 0 means "the whole window". Its client is told.
+        self.context_limit = context_limit
         self._clients: dict[str, OpenAICompatClient] = {}
         self._start_model = self.resolved.model.name  # where a failed switch falls back to
         self.client = self._client_for(self.resolved)
@@ -482,6 +499,7 @@ class Agent:
         # H2h: ask the user about the task's first plan (setting plan_approval, off by default). Only with
         # someone to answer: an unattended run has no asker and is never held for a reply.
         self.plan_approval = plan_approval
+        self.step_driver = step_driver  # H48: settle the plan's current step before writing on (off by default)
         self._asker = asker
         self._bash_preapproved = False
         self.stop_event = stop_event or threading.Event()
@@ -498,9 +516,6 @@ class Agent:
         self._parts = ContextParts()  # what each step's prompt is made of (estimated, see context_parts.py)
         self._skills_text = ""
         self._request: dict[str, Any] = {}  # the latest step request's shape, for its usage event
-        # A sub-agent gets a smaller window than its model's, so both conversations fit the
-        # server's shared KV pool; 0 means "the whole window".
-        self.context_limit = context_limit
         self._parallel_share = 1  # sub-agents running at once share the room one would get alone
         self.read_only = read_only
         self.role = role
@@ -530,6 +545,8 @@ class Agent:
         # Steps whose check was dropped as one that cannot fail or is no command (the check, why): until the step
         # has a check again, the task is at best unverified.
         self._dropped: dict[int, tuple[str, str]] = {}
+        # Steps whose check another step names too (H48): a pass of it completes none of them.
+        self._shared: dict[int, list[int]] = {}
         self._runs = 0  # run() calls on this agent: the second and later are a review's fix passes
         self.files_written: list[str] = []
         self._read_pages: dict[str, set[int]] = {}
@@ -550,6 +567,7 @@ class Agent:
         # ...and the same files with what the next session needs of each: whether the task created it and
         # the step of its last change (H19a). The program knows this exactly; the notes need not recall it.
         self._files: dict[str, dict[str, Any]] = {}
+        self._deferred: set[str] = set()  # scripts of its own that keep failing (H49, ``RunState.deferred``)
         self.rules = Rules(enabled(default_rules()), self._emit)
         self._loaded_instructions: set[Path] = set()
         self._summary_noticed = False
@@ -568,7 +586,7 @@ class Agent:
                            WRITABLE_DIRS if mode == "research" else (),
                            browser=find_browser() if mode == "code" else None,
                            bash_preapproved=lambda: self._bash_preapproved)  # web front ends are code's
-        if mode == "research":  # notes and reports, not code: nothing to test, and the notes are the plan
+        if mode == "research" or ask:  # research: nothing to test; Ask: running tests can write caches
             tools = [t for t in tools if t.name != "RunTests"]
         elif mode == "reader":
             tools = [t for t in tools if t.name in READER_TOOLS]
@@ -595,10 +613,10 @@ class Agent:
         if search_history is not None:
             tools.append(search_history)
         parallel = self.resolved.model.max_parallel_subtasks
-        if delegate is not None and mode in ("code", "research"):
+        if delegate is not None and mode in ("code", "research") and not ask:  # an Ask task does not delegate
             tools.append(make_task_tool(delegate, lambda: self._delegate_budget(SUBAGENT_ROLE),
                                         lambda: self._subtask_cap(SUBAGENT_ROLE),
-                                        parallel=parallel, can_write=mode == "code"))
+                                        parallel=parallel, can_write=mode == "code" and not read_only))
         if reader is not None and mode == "research":
             # A paper plus the reply's room does not fit the coding cap of 32K; the caller has read no paper
             # itself, so what is left of its window (the budget) is large.
@@ -670,6 +688,8 @@ class Agent:
             self.checks.baseline.begin(self.workspace.root)  # the files as the agent found them (agent/baseline.py)
         self._plan_step = 0
         self.rules.new_run()
+        self._started_over = False  # a session that stalled has gone on as a fresh one (``_may_start_over``)
+        self._fresh_after_stall = False  # ...and the next session to open is that one (its opening says so)
         self._remember = []
         self._citations = None
         if self._runs == 1 and self.role == "main" and feature("citations"):
@@ -685,13 +705,16 @@ class Agent:
         self._emit(
             "task_start", task=task, model=model.name, provider=self.resolved.provider.name,
             work_dir=str(self.workspace.root), thinking=self.resolved.thinking, effort=self.effort, vision=model.vision,
-            attachments=_attachment_meta(attachments), mode=self.mode, local=self.resolved.provider.is_local(),
+            attachments=_attachment_meta(attachments), mode="ask" if self.ask else self.mode, local=self.resolved.provider.is_local(),
             guidance=guidance_of(self.resolved),
             **({"max_steps_hard": self._original_max_steps * 3} if feature("step-extension") else {}),
             **({"max_cost": self.task_budget.limit} if feature("budget") else {}),
             **({"auto_mode": self.auto_mode} if self.auto_mode else {}), **self._limits(),
             harness=runinfo.harness(system_prompt, self.schemas, rules=rules_setting(),
-                                    enabled=[rule.name for rule in self.rules.rules]),
+                                    enabled=[rule.name for rule in self.rules.rules
+                                             if not rule.opt_in or step_driver_on(self.step_driver)]),
+            # The setting is not in harness.rules (FAMILIAR_RULES): said here, so that a record shows it.
+            **({"step_driver": True} if step_driver_on(self.step_driver) else {}),
         )
         if feature("scoped-instructions") and instructions and self._runs == 1:
             self._emit("instructions", files=[item.metadata() for item in instructions], at="task_start")
@@ -771,7 +794,9 @@ class Agent:
                 record=self._record_for(session, resume),
                 chapter_pack=(continuation_package(self.workspace.root)
                               if self.mode == "write" and feature("chapter-pack") else ""),
+                started_over=self._fresh_after_stall,
             )
+            self._fresh_after_stall = False  # a later handoff of the fresh session is an ordinary one
             if chapter_continuation:
                 opening += "\n\n" + chapter_continuation
             conversation.append({"role": "user", "content": user_content(opening, attachments or [])})
@@ -1024,7 +1049,7 @@ class Agent:
                     self._report_cut_off(step_in_session, cut_off, cut_reason, budget, cut_thinking, cut_output,
                                          guard if cut_reason == "thinking" else None,
                                          last=idle > MAX_IDLE_TURNS and not pending)
-                action = text_turn(self.mode, response.finish_reason, bool(response.content.strip()),
+                action = text_turn("ask" if self.ask else self.mode, response.finish_reason, bool(response.content.strip()),
                                    _looks_like_notes(response), idle, pending)
                 if action == TEXT_FINISH_DIRECT:
                     # Measured: a reader writes its notes as its reply and is then nudged into writing all of
@@ -1035,7 +1060,7 @@ class Agent:
                     summary = response.content.strip()
                     state = self._finish_state(True, summary, conversation, implicit=True)
                     # Ordinary chat replies already end on their first turn of text.
-                    refusal = (None if skips_finish_gates(self.mode, response.finish_reason, state.citations is not None)
+                    refusal = (None if skips_finish_gates("ask" if self.ask else self.mode, response.finish_reason, state.citations is not None)
                                else self.rules.before_finish(True, summary, state))
                     if refusal is None:
                         self._citations = state.citations
@@ -1097,6 +1122,12 @@ class Agent:
                 return _SessionEnd("finished", finished[1], success=finished[0], reason="finished")
             if self.rules.ending:
                 reason = self.rules.end_reason
+                if reason == "stalled" and self._may_start_over():
+                    self._started_over = self._fresh_after_stall = True
+                    self.rules.start_over()
+                    self.retained["decisions"] = []  # decided on the course being left; what not to retry stays
+                    notes, source = self._handoff_notes(conversation, START_OVER_NOTICE)
+                    return _SessionEnd("handoff", notes, source=source, passive=False)
                 notice = {"rework_limit": REWORK_LIMIT_NOTICE, "stalled": STALLED_NOTICE}[reason]
                 notes, _ = self._handoff_notes(conversation, notice)
                 return _SessionEnd(reason, f"Stopped: {self.rules.ending}. Where it got to:\n\n{notes}",
@@ -1160,6 +1191,15 @@ class Agent:
         notes, _ = self._handoff_notes(conversation, STEP_LIMIT_NOTICE)
         return _SessionEnd("max_steps", f"Stopped after reaching the step limit ({self.max_steps}). "
                                         f"{stalled}Where it got to:\n\n{notes}", notes=notes, progress=progress)
+
+    def _may_start_over(self) -> bool:
+        """Whether a task that stalls goes on in a fresh session, with notes for a change of course, instead of
+        stopping: once a run, for the main agent at work. What the user's Continue does, without waiting for it.
+
+        Measured on three palace runs (2026-12-11): each stopped once as stalled, and each finished once continued.
+        """
+        return (feature("stall-restart") and self.mode == "code" and self.role == "main" and not self.read_only
+                and not self._started_over and self._steps < self.max_steps)
 
     def _budget_end(self, conversation: Conversation) -> _SessionEnd:
         """Stop at the task's cost limit as at the step limit: notes to continue from (H10a).
@@ -1289,6 +1329,9 @@ class Agent:
                        and not check_only_at_finish() else None),
             loaded_instructions=self._loaded_instructions,
             steers=self.steers, memory_corrections=self.memory_corrections, project_root=self.memory_root,
+            step_driver=self.step_driver,
+            created=frozenset(path for path, change in self._files.items() if change["created"]),
+            deferred=self._deferred,
         )
 
     def _extendable(self) -> bool:
@@ -1518,12 +1561,13 @@ class Agent:
         (H25b). Once per command on the same files: after a write, a new run is due. A page check runs only
         when it looks without clicking or typing (as invariant 63's out-of-date reruns); a command only when
         it needs no approval (``CheckLog.run_now``). ``(outcome, detail)``: "ticked" (it passed: the step is
-        completed, or will be when the Plan call is merged), "failed", "invalid" (a check that cannot fail or is
-        no command: replace it), "not_run" (why).
+        completed, or will be when the Plan call is merged), "failed", "open" (not run now, but the step is known
+        not to be done: these files were tried already, or its review reopened it), "invalid" (a check that cannot
+        fail or is no command: replace it), "shared" (other steps name it too, H48), "not_run" (why).
         """
         key = (" ".join(step.check.split()), self.checks.writes)
         if not step.check or key in self._program_ran:
-            return "not_run", "the program already ran it on these files" if step.check else ""
+            return ("open", "the program already ran it on these files") if step.check else ("not_run", "")
         if not step.check.startswith("ViewPage"):  # a step of a Plan call not recorded yet still has its check
             cannot_fail = always_passes(step.check)
             if cannot_fail:
@@ -1532,7 +1576,9 @@ class Agent:
             if prose:
                 return "invalid", f"it is not a command: {prose}"
         if step.id in self._reopened:  # the same check passing again would overrule the review
-            return "not_run", "a step review reopened this step: run its check yourself once the findings are fixed"
+            return "open", "a step review reopened this step: run its check yourself once the findings are fixed"
+        if step.id in self._shared:  # a pass would not complete it (H48): nothing to run it for
+            return "shared", ", ".join(str(n) for n in self._shared[step.id] if n != step.id)
         self._program_ran.add(key)
         started = time.monotonic()
         if step.check.startswith("ViewPage"):
@@ -1612,14 +1658,15 @@ class Agent:
         root = self.workspace.root
         # A step the model marked on its own word, whose check has now passed, is verified after all.
         vouched = [s for s in plan.steps if s.status == "completed" and s.by == "self" and s.check
-                   and covers(spelled, s.check, root)]
+                   and s.id not in self._shared and covers(spelled, s.check, root)]
         for step in vouched:
             step.by = "check"
         if vouched:
             self._emit("plan", id=self._current_call, **plan.to_event())
         if self.checks.writes <= self._step_done_at:
             return ""
-        step = next((s for s in plan.candidates() if s.check and covers(spelled, s.check, root)), None)
+        step = next((s for s in plan.candidates() if s.check and s.id not in self._shared
+                     and covers(spelled, s.check, root)), None)
         if step is None:
             return ""
         after, reviewed = self._complete_by_run(step)  # a reopened step too: the model ran it again itself
@@ -1649,8 +1696,8 @@ class Agent:
     # ----- what a claim that a step is completed comes to: one place for every source ---------------------------
 
     def _proven(self, step: Step) -> bool:
-        """Whether a passing run on the files as they are covers *step*'s check."""
-        return (feature("plan-checks") and bool(step.check)
+        """Whether a passing run on the files as they are covers *step*'s check, and the check is its own (H48)."""
+        return (feature("plan-checks") and bool(step.check) and step.id not in self._shared
                 and self.checks.proven(step.check, self.workspace.root) is not None)
 
     def _judge_claim(self, step: Step, source: str, hold_unproven: bool = False) -> str:
@@ -1668,7 +1715,7 @@ class Agent:
         proven = self._proven(step)
         if source == "finish":
             return "check" if proven else ""
-        if source == "handoff" and hold_unproven and step.check and not proven:
+        if source == "handoff" and hold_unproven and step.check and step.id not in self._shared and not proven:
             return ""
         return "check" if proven else "self"
 
@@ -1733,7 +1780,8 @@ class Agent:
     def _client_for(self, resolved: Resolved) -> OpenAICompatClient:
         client = self._clients.get(resolved.model.name)
         if client is None:
-            client = self._clients[resolved.model.name] = make_client(resolved)
+            window = min(self.context_limit, resolved.model.context_length)  # 0: no smaller window than the model's
+            client = self._clients[resolved.model.name] = make_client(resolved, window)
         return client
 
     def _set_model_tool(self, allow_cloud: bool) -> Tool | None:
@@ -1903,6 +1951,23 @@ class Agent:
 
     # ----- layer 2: handoff -------------------------------------------------
 
+    def _stuck(self) -> dict[str, Any] | None:
+        """What the plan is stuck on, when that is a script the task wrote itself (H49): the fields of
+        ``HANDOFF_REQUEST_STUCK``. Only one ``stuck-test`` asked about, whose latest run failed, with other steps
+        waiting."""
+        state = self._state()
+        current = self._plan.current() if self._plan is not None else None
+        waiting = [s for s in self._plan.open() if s.id != current.id] if current is not None else []
+        if not self._deferred or len(waiting) < StuckTest.WAITING or not self.rules.has(StuckTest.name, state):
+            return None
+        failing = (own_script(c.command, self.workspace, state.created) for c in reversed(self.checks.unresolved()))
+        script = next((s for s in failing if s in self._deferred), None)
+        if script is None:
+            return None
+        following = next((s for s in waiting if s.id > current.id), waiting[0])
+        return {"script": script, "id": current.id, "step": current.text.rstrip("."), "waiting": len(waiting),
+                "next": following.id, "next_step": following.text.rstrip(".")}
+
     def _handoff_notes(self, conversation: Conversation, notice: str = HANDOFF_NOTICE,
                        clean: bool = False) -> tuple[str, str]:
         """Ask for handoff notes inside the same conversation, so its cached prefix is reused.
@@ -1918,11 +1983,15 @@ class Agent:
         self._emit("handoff_start")  # the content deltas that follow are the notes, not a step's reply
         context = self._context  # how full the conversation was when the notes were asked for
         sections = self.mode in ("code", "research") and feature("handoff-facts")
-        request = HANDOFF_REQUEST_SECTIONS.format(
-            why={STEP_LIMIT_NOTICE: HANDOFF_WHY_STEPS, REWORK_LIMIT_NOTICE: HANDOFF_WHY_REWORK,
-                 STALLED_NOTICE: HANDOFF_WHY_STALLED, BUDGET_NOTICE: HANDOFF_WHY_BUDGET,
-                 EXTENSION_NOTICE: HANDOFF_WHY_EXTENSION}.get(
-                notice, HANDOFF_WHY_CONTEXT)) if sections else HANDOFF_REQUEST
+        why = {STEP_LIMIT_NOTICE: HANDOFF_WHY_STEPS, REWORK_LIMIT_NOTICE: HANDOFF_WHY_REWORK,
+               STALLED_NOTICE: HANDOFF_WHY_STALLED, BUDGET_NOTICE: HANDOFF_WHY_BUDGET,
+               EXTENSION_NOTICE: HANDOFF_WHY_EXTENSION, START_OVER_NOTICE: HANDOFF_WHY_START_OVER}.get(notice, HANDOFF_WHY_CONTEXT)
+        request = HANDOFF_REQUEST_SECTIONS.format(why=why) if sections else HANDOFF_REQUEST
+        stuck = self._stuck() if sections and self.mode == "code" else None
+        if stuck is not None:  # H49: notes for a change of course
+            request = HANDOFF_REQUEST_STUCK.format(why=why, **stuck)
+            self._emit("rule", rule=StuckTest.name, action="forced",
+                       detail=f"handoff notes for a change of course: `{stuck['script']}` kept failing")
         writing_record = (chapter_handoff(self.workspace.root)
                           if self.mode == "write" and feature("write-handoff")
                           and notice in (HANDOFF_NOTICE, HANDOFF_REQUESTED) else "")
@@ -1966,7 +2035,8 @@ class Agent:
                 plan_steps = self._align_plan(statuses)
         corrections = {"missing_paths": 0, "failed_checks": 0, "unmentioned_files": 0}
         correction_text = ""
-        if notes and feature("handoff-corrections") and not writing_record:
+        # Not for notes of a change of course: they leave the failing script and its files out on purpose.
+        if notes and feature("handoff-corrections") and not writing_record and stuck is None:
             notes, compared = note_comparison(notes, self._files, self.checks)
             found = note_corrections(notes, self.workspace.root, compared)
             corrections = {key: len(entries) for key, entries in found.items()}
@@ -1976,6 +2046,8 @@ class Agent:
             notes, source = self._digest(conversation, OUT_OF_CONTEXT), "digest"
             corrections = dict.fromkeys(corrections, 0)
         if source == "model" and feature("handoff-decisions"):
+            if stuck is not None:  # what earlier sessions kept is about the course being left
+                self.retained = {key: [] for key in self.retained}
             accumulate_notes(notes, self.retained)
         if writing_record:
             notes += "\n\n" + writing_record
@@ -2069,10 +2141,12 @@ class Agent:
         unproven: list[Step] = []
         forced = ""  # checks that cannot fail, or are no command at all: not kept, and the model is told why
         for step in plan.steps:
-            if not ticking or not step.check or step.check.startswith("ViewPage"):
+            if not ticking or not step.check:
                 continue
-            passes = always_passes(step.check)
-            prose = "" if passes else not_a_command(step.check, self.workspace.root)
+            page = step.check.startswith("ViewPage")
+            passes = "" if page else always_passes(step.check)
+            prose = (not_a_page(step.check, self.workspace.root) if page
+                     else "" if passes else not_a_command(step.check, self.workspace.root))
             if passes or prose:
                 said = PLAN_CHECK_ALWAYS_PASSES if passes else PLAN_CHECK_NOT_A_COMMAND
                 forced += said.format(id=step.id, check=step.check, why=passes or prose)
@@ -2080,6 +2154,11 @@ class Agent:
                 step.check = ""
             else:
                 self._dropped.pop(step.id, None)  # a check that can say something replaced the dropped one
+        before, self._shared = self._shared, (shared_checks(plan.steps, self.workspace.root) if ticking else {})
+        if announce and self._shared and set(self._shared) != set(before):  # said when the sharing changes
+            named = {s.id: s.check for s in plan.steps}
+            for ids in sorted({tuple(ids) for ids in self._shared.values()}):
+                forced += PLAN_CHECK_SHARED.format(ids=", ".join(map(str, ids)), check=named[ids[0]])
         held = []  # newly marked, but its review reopened it and no file has changed since
         for step in plan.steps:
             if step.status != "completed":
@@ -2091,7 +2170,7 @@ class Agent:
                     held.append(step.id)
                     continue
                 self._mark_completed(step, by)
-                if ticking and step.check and by == "self":
+                if ticking and step.check and by == "self" and step.id not in self._shared:
                     unproven.append(step)
         self._plan = plan
         self._plan_moved()
@@ -2340,6 +2419,7 @@ class Agent:
         images: list[str] = []
         files: list[str] = []  # pictures the tool saved for the user, shown with the call (not sent to the model)
         caption = ""
+        source = ""
         existed = True
         if call.name in ("Write", "Edit") and isinstance(args.get("file_path"), str):
             try:
@@ -2352,7 +2432,9 @@ class Agent:
             self._bash_preapproved = state.command_approved
             output, is_error = tool.call(args), False
             if isinstance(output, ToolOutput):
-                output, images, files, caption = output.text, output.images, output.files, output.caption
+                output, images, files, caption, source = (
+                    output.text, output.images, output.files, output.caption, output.source,
+                )
         except ToolError as e:
             output, is_error = f"Error: {e}", True
         except Exception as e:  # a tool bug must not kill the task; the model sees it and adapts
@@ -2391,7 +2473,8 @@ class Agent:
         self._emit("tool_result", id=call.id, name=call.name, output=output, is_error=is_error,
                    elapsed=time.monotonic() - start, images=len(images), **({"previews": previews} if previews else {}),
                    **({"files": files, "root": str(self.workspace.root)} if files else {}),
-                   **({"caption": caption} if caption else {}))
+                   **({"caption": caption} if caption else {}),
+                   **({"source": source} if source else {}))
         return output, images
 
     def _remember_read_pages(self, args: dict[str, Any], output: str) -> None:

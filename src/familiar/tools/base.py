@@ -15,12 +15,15 @@ class ToolOutput:
 
     *files* are pictures the tool saved for the user (paths relative to the workspace): the page shows them
     with the call, the model is not sent them (it can Read one to look). A *caption* can identify what made them.
+    *source* names which service produced the result (e.g. ``DuckDuckGo``, ``Exa``, ``direct``) for the tool
+    card header, without changing the text sent to the model.
     """
 
     text: str
     images: list[str] = field(default_factory=list)
     files: list[str] = field(default_factory=list)
     caption: str = ""
+    source: str = ""
 
 
 @dataclass

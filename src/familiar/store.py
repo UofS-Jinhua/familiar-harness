@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from familiar.attachments import EXTRACTED
 from familiar.config import home_dir
 
 SCHEMA = """
@@ -346,7 +347,7 @@ class Store:
         """Where this chat's tasks copied attachments, relative to their workspace (``.la-attachments/...``).
 
         Read back from the ``task_start`` and ``steer`` events, which record each copy's path; a PDF's
-        extracted text sits beside it as ``<path>.txt``, and so does a Word document's.
+        extracted text sits beside it as ``<path>.txt``, and so does a Word, Excel or PowerPoint file's.
         """
         with self._lock:
             rows = self._db.execute(
@@ -357,7 +358,7 @@ class Store:
             for attachment in json.loads(row["data"]).get("attachments") or []:
                 if attachment.get("path"):
                     paths.add(attachment["path"])
-                    if attachment.get("kind") in ("pdf", "docx"):
+                    if attachment.get("kind") in EXTRACTED:
                         paths.add(attachment["path"] + ".txt")
         return paths
 

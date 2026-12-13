@@ -106,6 +106,44 @@ def test_edit_not_found_shows_closest_lines(project, tools):
         t["Edit"].call({"file_path": "a.py", "old_string": "return sum(xs) / len(x)", "new_string": "return 0"})
 
 
+def test_edit_not_found_points_at_the_block_among_many_common_lines(project, tools):
+    """A long file of lookalike functions: the block with the rare lines wins, not one sharing only ``return``."""
+    _, t = tools
+    filler = "".join(f"def f{i}(x):\n    y = x + {i}\n    return y\n\n" for i in range(600))
+    target = "def total(xs):\n    count = len(xs)\n    s = sum(xs)\n    mean = s / count\n    return mean\n"
+    (project / "a.py").write_text(filler + target + filler, encoding="utf-8")
+    t["Read"].call({"file_path": "a.py"})
+    first = filler.count("\n") + 1
+    typo = target.replace("mean = s / count", "mean = s / cnt").rstrip("\n")
+    with pytest.raises(ToolError, match=f"most similar text is at lines {first}-{first + 4}"):
+        t["Edit"].call({"file_path": "a.py", "old_string": typo, "new_string": "pass"})
+
+
+def test_edit_not_found_lands_on_the_block_when_only_its_first_lines_are_unchanged(project, tools):
+    """Every window covering the unchanged lines shares as many: the vote for their alignment picks the right one."""
+    _, t = tools
+    filler = "".join(f"value_{i} = {i}\n" for i in range(300))
+    body = [f"    step_{i} = compute({i}, mode='fast')" for i in range(30)]
+    (project / "a.py").write_text(filler + "def run():\n" + "\n".join(body) + "\n" + filler, encoding="utf-8")
+    t["Read"].call({"file_path": "a.py"})
+    old = "\n".join(["def run():", *body[:5], *(line + "  # note" for line in body[5:])])
+    with pytest.raises(ToolError, match="most similar text is at lines 301-331"):
+        t["Edit"].call({"file_path": "a.py", "old_string": old, "new_string": "pass"})
+
+
+def test_edit_not_found_still_points_somewhere_when_its_only_unchanged_line_is_common(project, tools):
+    """Its one exact line is an ``else:`` the file has in many places, some windows with two of them."""
+    _, t = tools
+    filler = "".join(f"if a{i}:\n    x = {i}\nelse:\n    x = -{i}\n" for i in range(150))
+    block = ["if ready(job):", "    job.start(now)", "    log.info(job)", "else:", "    queue.put(job)",
+             "    log.debug(queue)"]
+    (project / "a.py").write_text(filler + "\n".join(block) + "\n" + filler, encoding="utf-8")
+    t["Read"].call({"file_path": "a.py"})
+    old = "\n".join(line if line == "else:" else line.replace("job", "jb").replace("queue", "q") for line in block)
+    with pytest.raises(ToolError, match="most similar text is at lines 601-606"):
+        t["Edit"].call({"file_path": "a.py", "old_string": old, "new_string": "pass"})
+
+
 def test_edit_preserves_crlf(project, tools):
     _, t = tools
     (project / "a.txt").write_bytes(b"one\r\ntwo\r\n")

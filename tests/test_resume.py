@@ -5,7 +5,7 @@ from fastapi.testclient import TestClient
 from scripted_server import ScriptedLLM
 
 from familiar.agent import Agent, ChatSession
-from familiar.agent.chat import CONTINUED_RESULT, MAX_RESULT_CHARS, format_history, unfinished_result
+from familiar.agent.chat import CONTINUED_RESULT, MAX_RESULT_CHARS, continued_chain, format_history, unfinished_result
 from familiar.agent.handoff import events_digest
 from familiar.agent.loop import Resume
 from familiar.cli.main import main
@@ -171,6 +171,21 @@ def test_the_history_keeps_what_is_next_of_an_unfinished_task():
     shown = unfinished_result(record(plain, plain), MAX_RESULT_CHARS)
     assert shown.startswith("Did things.") and shown.endswith("LEFT: the height lookup.") and "characters omitted" in shown
     assert unfinished_result(record("short", "short"), MAX_RESULT_CHARS) == "short"
+
+
+def test_the_history_keeps_one_line_of_every_run_the_task_continues():
+    """H49. Measured: a task continued five times opened with five generations of notes, all superseded."""
+    def run(name, continues=""):
+        found = record(f"stopped. ## Next\nnotes of {name}", f"## Next\nnotes of {name}")
+        found.id, found.continues = name, continues
+        return found
+
+    other, first, second = run("other"), run("first"), run("second", "first")
+    assert continued_chain([other, first, second], "second") == {"first", "second"}
+    assert continued_chain([other, first, second], "") == set()
+    shown = format_history([other, first, second], continued="second")
+    assert shown.count(CONTINUED_RESULT) == 2 and "notes of first" not in shown and "notes of second" not in shown
+    assert "notes of other" in shown  # another, unfinished task keeps its own
 
 
 def test_the_page_continues_a_task_over_the_socket(llm, registry, project, tmp_path):

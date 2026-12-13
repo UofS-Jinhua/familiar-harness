@@ -1,6 +1,7 @@
 import { useText } from "../language";
 import { useEffect, useState } from "react";
 import { api, type ImageServiceView, type ModelSpec, type Preset, type ProbeResult, type ProviderView, type RegistryView, type SkillList, type WebView, type ShareState } from "../api";
+import { pollWhileVisible } from "../poll";
 import { ask, confirmAction } from "./ConfirmDialog";
 import { ROUND, scaledBudget, windowScale } from "../budgets";
 import { Codicon } from "./Codicon";
@@ -140,8 +141,7 @@ function Sharing() {
   useEffect(() => {
     const load = () => api.share().then(setState).catch((e) => setError(String(e.message ?? e)));
     load();
-    const timer = setInterval(load, 3000);
-    return () => clearInterval(timer);
+    return pollWhileVisible(load, 3000);
   }, []);
   if (!state) return error ? <div className="info small tone-error">{error}</div> : null;
   const toggle = async () => {
@@ -231,97 +231,236 @@ function Skills({ workDir }: { workDir: string }) {
   );
 }
 
+const SEARCH_LABELS: Record<string, string> = {
+  duckduckgo: "DuckDuckGo",
+  searxng: "SearXNG",
+  brave: "Brave",
+  tavily: "Tavily",
+  exa: "Exa",
+  deepseek: "DeepSeek",
+};
+
 const SEARCH_HELP: Record<string, string> = {
   duckduckgo: "no key needed; DuckDuckGo may block a machine it takes for a bot",
   searxng: "your own SearXNG instance (enable format json in its settings.yml)",
   brave: "Brave Search API key",
-  tavily: "Tavily API key",
-  deepseek: "DeepSeek's Search API on the DeepSeek key, US$0.75 per 1,000 searches",
-  off: "no WebSearch; WebFetch still reads URLs",
+  tavily: "Tavily API key (also supports WebFetch fallback via Extract)",
+  exa: "Exa API key (also supports WebFetch fallback via Contents)",
+  deepseek: "DeepSeek Search & Fetch API on the DeepSeek key, US$0.75 per 1,000 calls",
 };
 
-// WebSearch and WebFetch: whether the agent has them and where search results come from.
+const KEY_ENVS: Record<string, string> = {
+  brave: "BRAVE_API_KEY",
+  tavily: "TAVILY_API_KEY",
+  exa: "EXA_API_KEY",
+  deepseek: "DEEPSEEK_API_KEY",
+};
+
+interface WebProviderDraft {
+  backend: string;
+  ask: boolean;
+  url: string;
+  api_key_env: string;
+  api_key: string;
+  has_key: boolean;
+}
+
+// WebSearch and WebFetch: whether the agent has them and the ordered list of search/fetch fallback services.
 function Web() {
   const t = useText();
   const [view, setView] = useState<WebView | null>(null);
-  const [form, setForm] = useState({ search: "duckduckgo", url: "", api_key: "", enabled: true, fallback: "", deepseek_key: "" });
+  const [enabled, setEnabled] = useState(true);
+  const [providers, setProviders] = useState<WebProviderDraft[]>([]);
+  const [defaultResults, setDefaultResults] = useState(8);
+  const [fallbackMin, setFallbackMin] = useState(3);
+  const [addChoice, setAddChoice] = useState("");
   const [status, setStatus] = useState<{ tone: string; text: string } | null>(null);
 
   const load = (v: WebView) => {
     setView(v);
-    setForm({ search: v.search, url: v.url, api_key: "", enabled: v.enabled, fallback: v.fallback ?? "", deepseek_key: "" });
+    setEnabled(v.enabled);
+    const list = (v.providers ?? []).map((p) => ({
+      backend: p.backend,
+      ask: p.ask,
+      url: p.url,
+      api_key_env: p.api_key_env,
+      api_key: "",
+      has_key: p.has_key,
+    }));
+    setProviders(list);
+    setDefaultResults(v.default_results ?? 8);
+    setFallbackMin(v.fallback_min_results ?? 3);
+    const used = new Set(list.map((p) => p.backend));
+    const next = (v.engines ?? []).find((e) => !used.has(e)) ?? "";
+    setAddChoice(next);
   };
   useEffect(() => { api.web().then(load).catch(() => setView(null)); }, []);
   if (!view) return null;
 
+  const maxResults = view.max_results || 10;
+  const fetchSet = new Set(view.fetch_backends ?? ["exa", "tavily", "deepseek"]);
+  const usedBackends = new Set(providers.map((p) => p.backend));
+  const available = (view.engines ?? []).filter((e) => !usedBackends.has(e));
+  const chosenAdd = available.includes(addChoice) ? addChoice : (available[0] ?? "");
+
+  const updateProvider = (index: number, patch: Partial<WebProviderDraft>) => {
+    setProviders((prev) => prev.map((p, i) => (i === index ? { ...p, ...patch } : p)));
+  };
+  const moveProvider = (index: number, delta: number) => {
+    setProviders((prev) => {
+      const target = index + delta;
+      if (target < 0 || target >= prev.length) return prev;
+      const copy = [...prev];
+      [copy[index], copy[target]] = [copy[target], copy[index]];
+      return copy;
+    });
+  };
+  const removeProvider = (index: number) => {
+    setProviders((prev) => prev.filter((_, i) => i !== index));
+  };
+  const addProvider = () => {
+    if (!chosenAdd) return;
+    setProviders((prev) => [
+      ...prev,
+      {
+        backend: chosenAdd,
+        ask: chosenAdd === "deepseek" && prev.length > 0,
+        url: "",
+        api_key_env: "",
+        api_key: "",
+        has_key: Boolean(view.stored_keys?.[chosenAdd]),
+      },
+    ]);
+  };
+
   const save = async () => {
     setStatus(null);
     try {
-      load(await api.putWeb({ ...form, api_key: form.api_key.trim() || undefined, deepseek_key: form.deepseek_key.trim() || undefined }));
-      setStatus({ tone: "tone-ok", text: "saved; applies from the next task" });
+      load(await api.putWeb({
+        enabled,
+        default_results: defaultResults,
+        fallback_min_results: fallbackMin,
+        providers: providers.map((p) => ({
+          backend: p.backend,
+          ask: p.ask,
+          url: p.url.trim(),
+          api_key_env: p.api_key_env.trim(),
+          api_key: p.api_key.trim() || undefined,
+        })),
+      }));
+      setStatus({ tone: "tone-ok", text: t("saved; applies from the next task", "已保存；从下一个任务生效") });
     } catch (e: any) {
       setStatus({ tone: "tone-error", text: String(e.message ?? e) });
     }
   };
   const test = async () => {
-    setStatus({ tone: "", text: "searching…" });
+    setStatus({ tone: "", text: t("searching…", "正在搜索…") });
     try {
-      const { results } = await api.tryWebSearch("speculative decoding");
-      setStatus({ tone: "tone-ok", text: results.length ? `works: ${results[0].title} — ${results[0].url}` : "works, but found nothing" });
+      const { results, note, source } = await api.tryWebSearch("speculative decoding");
+      const via = source ? ` via ${source}` : "";
+      const tail = note ? ` · ${note}` : "";
+      setStatus({
+        tone: "tone-ok",
+        text: results.length
+          ? `works (${results.length}${via}): ${results[0].title} — ${results[0].url}${tail}`
+          : `works${via}, but found nothing${tail}`,
+      });
     } catch (e: any) {
       setStatus({ tone: "tone-error", text: String(e.message ?? e) });
     }
   };
-  const keyed = form.search === "brave" || form.search === "tavily" || form.search === "deepseek";
-  const keyEnv = ({ brave: "BRAVE_API_KEY", tavily: "TAVILY_API_KEY", deepseek: "DEEPSEEK_API_KEY" } as Record<string, string>)[form.search];
-  const fallbackKey = form.fallback === "deepseek" && form.search !== "deepseek";
 
   return (
     <>
       <div className="section-title">{t("Web", "网页")}</div>
       <div className="form-grid">
         <label>{t("web tools", "网页工具")}
-          <select value={form.enabled ? "on" : "off"} onChange={(e) => setForm({ ...form, enabled: e.target.value === "on" })}>
+          <select value={enabled ? "on" : "off"} onChange={(e) => setEnabled(e.target.value === "on")}>
             <option value="on">{t("WebSearch and WebFetch", "网页搜索和抓取")}</option>
             <option value="off">{t("none (no internet here)", "关闭（无互联网访问）")}</option>
           </select>
         </label>
-        <label>{t("search with", "搜索服务")}
-          <select value={form.search} disabled={!form.enabled} onChange={(e) => setForm({ ...form, search: e.target.value })}>
-            {view.backends.map((b) => <option key={b} value={b}>{b}</option>)}
+        <label title={t("Default number of results WebSearch returns when the model does not specify max_results.", "模型未指定 max_results 时，WebSearch 默认返回的搜索条数。")}>{t("default results", "默认返回条数")}
+          <select disabled={!enabled} value={defaultResults} onChange={(e) => setDefaultResults(Number(e.target.value))}>
+            {Array.from({ length: maxResults }, (_, i) => i + 1).map((n) => (
+              <option key={n} value={n}>{n}</option>
+            ))}
           </select>
         </label>
-        {form.search === "searxng" && (
-          <label>{t("SearXNG address", "SearXNG 地址")}<input value={form.url} placeholder="http://127.0.0.1:8888"
-            onChange={(e) => setForm({ ...form, url: e.target.value })} /></label>
-        )}
-        {keyed && (
-          <label>{t("API key", "API 密钥")}
-            <input type="password" autoComplete="off" value={form.api_key}
-              placeholder={(view.search === form.search && view.has_key) || (form.search === "deepseek" && view.fallback_has_key) ? "stored — leave empty to keep" : `stored as ${keyEnv}`}
-              onChange={(e) => setForm({ ...form, api_key: e.target.value })} />
-          </label>
-        )}
-        <div className="dim small wide">{SEARCH_HELP[form.search]}</div>
-        <label title="When the search above fails (refused, rate-limited) or finds fewer than 3 results, or a page cannot be read, ask DeepSeek's Search and Fetch APIs as well. They are paid, so the first such call in a task asks you; your answer holds for the rest of that task.">{t("when it fails or finds little", "搜索失败或结果不足时")}
-          <select value={form.fallback} disabled={!form.enabled} onChange={(e) => setForm({ ...form, fallback: e.target.value })}>
-            <option value="">{t("report it to the agent", "向助手报告")}</option>
-            <option value="deepseek">{t("ask, then use DeepSeek (paid)", "询问后使用 DeepSeek（付费）")}</option>
+        <label title={t("Continue down the fallback list when merged unique results are fewer than this number (0 = fall back only on error; 1 = error or no results).", "累计去重结果少于该条数时继续尝试下一个兜底服务（0 = 仅报错时兜底；1 = 报错或 0 条时兜底）。")}>{t("fall back below", "结果少于此数时兜底")}
+          <select disabled={!enabled} value={fallbackMin} onChange={(e) => setFallbackMin(Number(e.target.value))}>
+            <option value={0}>{t("0 (errors only)", "0（仅报错时）")}</option>
+            <option value={1}>{t("1 (error or 0 results)", "1（报错或无结果）")}</option>
+            {Array.from({ length: Math.max(0, maxResults - 1) }, (_, i) => i + 2).map((n) => (
+              <option key={n} value={n}>{n}</option>
+            ))}
           </select>
         </label>
-        {fallbackKey && (
-          <label>{t("DeepSeek API key", "DeepSeek API 密钥")}
-            <input type="password" autoComplete="off" value={form.deepseek_key}
-              placeholder={view.fallback_has_key ? "stored — leave empty to keep" : "stored as DEEPSEEK_API_KEY"}
-              onChange={(e) => setForm({ ...form, deepseek_key: e.target.value })} />
-          </label>
-        )}
-        {form.fallback === "deepseek" && (
-          <div className="dim small wide">DeepSeek Search and Fetch cost US$0.75 per 1,000 calls on the same key as the DeepSeek models; you are asked once per task before the first one.</div>
+        {enabled && (
+          <div className="wide web-chain">
+            <div className="dim small">
+              {t(
+                "Priority order: #1 is the primary search service; later ones run in order on failure or too few results. Exa, Tavily and DeepSeek also fall back for failed or JS-only WebFetch pages.",
+                "搜索与兜底顺序：第 1 个为默认搜索，失败或结果不足时按顺序尝试后续服务。Exa、Tavily 和 DeepSeek 也会在网页直抓失败或纯 JS 页面时依次兜底。"
+              )}
+            </div>
+            {providers.length === 0 ? (
+              <div className="dim small">{t("WebSearch is off (WebFetch still reads URLs). Add a service below to enable search.", "WebSearch 已关闭（WebFetch 仍可抓取网页）。在下方添加服务以启用搜索。")}</div>
+            ) : providers.map((item, idx) => {
+              const keyEnv = item.api_key_env || KEY_ENVS[item.backend] || "";
+              const supportsFetch = fetchSet.has(item.backend);
+              return (
+                <div className="web-chain-row" key={item.backend}>
+                  <div className="web-chain-head">
+                    <span className={`chip ${idx === 0 ? "cloud" : ""}`}>
+                      {idx === 0 ? t("#1 Primary", "#1 默认") : t(`#${idx + 1} Fallback`, `#${idx + 1} 兜底`)}
+                    </span>
+                    <strong className="mono">{SEARCH_LABELS[item.backend] ?? item.backend}</strong>
+                    {supportsFetch && <span className="chip" title={t("Also falls back for WebFetch on failed or JS-only pages", "网页直抓失败或纯 JS 页时也可用它兜底")}>fetch</span>}
+                    {keyEnv && (
+                      <span className={`chip ${item.has_key || item.api_key.trim() ? "ok" : "warn"}`}>
+                        {item.has_key || item.api_key.trim() ? t("key set", "已有密钥") : t("no key", "缺少密钥")}
+                      </span>
+                    )}
+                    <span className="spacer" />
+                    <label className="web-ask" title={t("Ask you once per task before using this service (skipped in unattended runs and --yes).", "每个任务首次使用前弹窗确认（无人值守和 --yes 下自动跳过）。")}>
+                      <input type="checkbox" checked={item.ask} onChange={(e) => updateProvider(idx, { ask: e.target.checked })} />
+                      <span>{t("ask first", "先问我")}</span>
+                    </label>
+                    <button type="button" disabled={idx === 0} title={t("Move up", "上移")} onClick={() => moveProvider(idx, -1)}>↑</button>
+                    <button type="button" disabled={idx === providers.length - 1} title={t("Move down", "下移")} onClick={() => moveProvider(idx, 1)}>↓</button>
+                    <button type="button" title={t("Remove", "移除")} onClick={() => removeProvider(idx)}>×</button>
+                  </div>
+                  <div className="web-chain-body">
+                    {item.backend === "searxng" && (
+                      <input value={item.url} placeholder="http://127.0.0.1:8888"
+                        onChange={(e) => updateProvider(idx, { url: e.target.value })} />
+                    )}
+                    {keyEnv && (
+                      <input type="password" autoComplete="off" value={item.api_key}
+                        placeholder={item.has_key ? t("stored — leave empty to keep", "已保存 — 留空保持不变") : `stored as ${keyEnv}`}
+                        onChange={(e) => updateProvider(idx, { api_key: e.target.value })} />
+                    )}
+                    <span className="dim small">{SEARCH_HELP[item.backend]}</span>
+                  </div>
+                </div>
+              );
+            })}
+            {available.length > 0 && (
+              <div className="web-chain-add">
+                <select value={chosenAdd} onChange={(e) => setAddChoice(e.target.value)}>
+                  {available.map((b) => (
+                    <option key={b} value={b}>{SEARCH_LABELS[b] ?? b}</option>
+                  ))}
+                </select>
+                <button type="button" onClick={addProvider}>{t("+ Add service", "+ 添加服务")}</button>
+              </div>
+            )}
+          </div>
         )}
         <div className="wide row-actions">
           <button onClick={save}>{t("Save", "保存")}</button>
-          {view.enabled && view.search !== "off" && <button onClick={test}>{t("Try a search", "试搜")}</button>}
+          {view.enabled && view.providers.length > 0 && <button onClick={test}>{t("Try a search", "试搜")}</button>}
         </div>
       </div>
       {status && <div className={`info small ${status.tone}`}>{status.text}</div>}

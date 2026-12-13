@@ -72,7 +72,8 @@ def test_check_only_at_finish_switch_parsing_and_harness_recording(llm, registry
     assert finish_only_harness["prompt"] == default_harness["prompt"]
     assert finish_only_harness["tools"] == default_harness["tools"]
     assert finish_only_harness["rules"] == "all,check-only-at-finish"
-    assert finish_only_harness["rules_enabled"] == all_names
+    # An opt-in rule is recorded only where it runs (H48), though it stays registered.
+    assert finish_only_harness["rules_enabled"] == [r.name for r in default_rules() if not r.opt_in]
 
 
 def test_midrun_diagnostics_hidden_reruns_plan_stale_and_step_evidence_are_deferred_to_finish(
