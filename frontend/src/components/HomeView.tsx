@@ -19,9 +19,15 @@ const AlmanacBody = lazy(() => import("./HomeAlmanac").then((m) => ({ default: m
 
 /** How the paper scene moves: animated or a still picture ("off": none, from before Blank was a scene). */
 export type WallpaperMode = "animated" | "still" | "off";
-/** The home page's background: the paper theatre across the bottom, or the user's own: one of their last five
- *  pictures, or none (a plain background). */
-export type HomeScene = "paper" | "custom";
+/** The home page's background: the architectural ink sketch across the bottom (default), the paper theatre, or the
+ *  user's own: one of their last five pictures, or none (a plain background). */
+export type HomeScene = "sketch" | "paper" | "custom";
+
+/** The architectural garden ink sketch across the bottom: dark ink on warm paper in the light theme, warm silver
+ *  lines on charcoal in the dark one (CSS mask over a single transparent WebP). */
+export function SketchScene() {
+  return <div className="sketch-frame" aria-hidden="true"><div className="sketch-scene" /></div>;
+}
 
 /** The paper-theatre scene in the bottom-right corner (paperScene.ts): moonlit at night, ink and vermilion by day.
  *  Transparent, so it sits on the page; the pointer moves its layers apart, and clicks play with it. */
@@ -125,7 +131,7 @@ export function HomeView({ dark, wallpaper, scene, background, sidebarOpen, proj
   const RECENT_SHOWN = 3, RECENT_EXPANDED = 8;
   const [stopping, setStopping] = useState<number | null>(null);
   const date = useHomeClock();
-  const look = scene === "paper" ? "paper" : background ? "image" : "blank";
+  const look = scene === "sketch" ? "sketch" : scene === "paper" ? "paper" : background ? "image" : "blank";
 
   // What the agent's commands left running, refreshed while the home page is shown and the window visible.
   useEffect(() => {
@@ -212,7 +218,7 @@ export function HomeView({ dark, wallpaper, scene, background, sidebarOpen, proj
 
   return (
     <div className={`home scene-${look} ${look === "blank" ? "no-wallpaper" : ""} ${panels ? "" : "panels-hidden"}`}>
-      {look === "image" ? <BackgroundImage name={background} /> : look === "paper" ? <PaperScene dark={dark} mode={wallpaper} /> : null}
+      {look === "image" ? <BackgroundImage name={background} /> : look === "paper" ? <PaperScene dark={dark} mode={wallpaper} /> : look === "sketch" ? <SketchScene /> : null}
       <div className="home-scroll">
         <header className={`home-hero ${language === "en" ? "without-almanac" : ""}`}>
           <div className="home-welcome">

@@ -3,7 +3,7 @@
 Each picture is one file in ``home_dir()/home-backgrounds``, named by its content (the same picture stored twice is
 one file). The settings say which ones there are and which is shown:
 
-- ``home_scene``: ``custom`` shows a picture or nothing; unset is the paper scene.
+- ``home_scene``: ``custom`` shows a picture or nothing; ``paper`` is the paper scene; unset is the sketch scene.
 - ``home_backgrounds``: the pictures' names, the one used last first; at most ``KEEP``. Storing one more drops the
   one unused longest, file and all.
 - ``home_background``: the name of the picture shown; unset is the plain background.

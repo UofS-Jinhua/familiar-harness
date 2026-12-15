@@ -1355,12 +1355,12 @@ button.chat-example:hover:not(:disabled) { background: var(--toolbar-hover); col
 .git-init-ignore { min-height: 180px; max-height: 40vh; resize: vertical; font-family: var(--mono, monospace); font-size: 12px; overflow: auto; }
 .git-init-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
-/* ---- Home page: glass panels over the background (the paper scene, a plain one, or the user's picture) */
-:root { --home-glass: rgba(255, 255, 255, .84); --home-glass-border: rgba(255, 255, 255, .7); --home-shadow: rgba(30, 40, 60, .16); }
+/* ---- Home page: glass panels over the background (the sketch, the paper scene, a plain one, or the user's picture) */
+:root { --home-glass: rgba(255, 255, 255, .84); --home-glass-border: rgba(255, 255, 255, .7); --home-shadow: rgba(30, 40, 60, .16); --sketch-ink: rgba(46, 41, 35, .86); }
 @media (prefers-color-scheme: dark) {
-  :root:not([data-theme="light"]) { --home-glass: rgba(20, 22, 32, .8); --home-glass-border: rgba(255, 255, 255, .09); --home-shadow: rgba(0, 0, 0, .4); }
+  :root:not([data-theme="light"]) { --home-glass: rgba(20, 22, 32, .8); --home-glass-border: rgba(255, 255, 255, .09); --home-shadow: rgba(0, 0, 0, .4); --sketch-ink: rgba(224, 222, 214, .70); }
 }
-:root[data-theme="dark"] { --home-glass: rgba(20, 22, 32, .8); --home-glass-border: rgba(255, 255, 255, .09); --home-shadow: rgba(0, 0, 0, .4); }
+:root[data-theme="dark"] { --home-glass: rgba(20, 22, 32, .8); --home-glass-border: rgba(255, 255, 255, .09); --home-shadow: rgba(0, 0, 0, .4); --sketch-ink: rgba(224, 222, 214, .70); }
 .home { position: relative; flex: 1; min-height: 0; display: flex; overflow: hidden; background: var(--bg); }
 .home.no-wallpaper { background: var(--panel); }
 .home-picture { position: absolute; inset: 0; background: center / cover no-repeat; }
@@ -1613,11 +1613,37 @@ button.switch.on .switch-knob { left: 18px; background: #fff; }
 /* The cards stay clickable above the scene; the empty part of the page lets clicks through to it. */
 .home.scene-paper .home-scroll { pointer-events: none; }
 .home.scene-paper .home-hero, .home.scene-paper .home-grid > * { pointer-events: auto; }
-.home.scene-paper .home-hero, .home.scene-paper .home-card { background: color-mix(in srgb, var(--bg) 78%, transparent); }
+.home.scene-paper .home-hero, .home.scene-paper .home-card,
+.home.scene-sketch .home-hero, .home.scene-sketch .home-card { background: color-mix(in srgb, var(--bg) 78%, transparent); }
+
+/* ---- Home page & empty sessions: the architectural garden ink sketch across the bottom (home-sketch.webp) */
+.sketch-frame {
+  --sketch-height: 64%;
+  position: absolute; left: 20px; right: 20px; bottom: 10px;
+  height: min(var(--sketch-height), 640px);
+  pointer-events: none;
+  transition: height .25s ease;
+}
+.sketch-scene {
+  width: 100%; height: 100%;
+  background-color: var(--sketch-ink);
+  -webkit-mask-image: url("./assets/home-sketch.webp");
+  mask-image: url("./assets/home-sketch.webp");
+  -webkit-mask-repeat: no-repeat;
+  mask-repeat: no-repeat;
+  -webkit-mask-position: center bottom;
+  mask-position: center bottom;
+  -webkit-mask-size: contain;
+  mask-size: contain;
+}
+.home.scene-sketch.panels-hidden .sketch-frame { --sketch-height: 82%; height: min(var(--sketch-height), 760px); }
+@media (prefers-reduced-motion: reduce) { .sketch-frame { transition: none; } }
 @container home (max-width: 600px) {
   .home.scene-paper .paper-frame { --scene-height: 44%; }
+  .home.scene-sketch .sketch-frame { left: 8px; right: 8px; bottom: 8px; --sketch-height: 46%; }
   /* Scrolled to the end, the cards clear the scene. */
   .home.scene-paper .home-scroll { padding-bottom: 40vh; }
+  .home.scene-sketch .home-scroll { padding-bottom: 36vh; }
 }
 
 /* The stage holds the scene's layers: stretched to a new size at once, then replaced by one drawn for it. */
@@ -1625,11 +1651,13 @@ button.switch.on .switch-knob { left: 18px; background: #fff; }
 /* An empty session or chat: the same scene below its hints, above the message box. */
 .transcript-frame.with-backdrop { container: backdrop / size; }
 .transcript-frame.with-backdrop .paper-frame { --scene-height: 50%; }
+.transcript-frame.with-backdrop .sketch-frame { left: 20px; right: 20px; bottom: 6px; --sketch-height: 54%; height: min(var(--sketch-height), 520px); }
 .transcript-frame.with-backdrop .transcript { pointer-events: none; }
 .transcript-frame.with-backdrop .welcome { position: relative; pointer-events: auto; }
 /* Short or narrow (the hints wrap onto more lines): a lower scene, and the hints a little higher. */
 @container backdrop (max-height: 520px) or (max-width: 600px) {
   .transcript-frame.with-backdrop .paper-frame { --scene-height: 38%; }
+  .transcript-frame.with-backdrop .sketch-frame { left: 8px; right: 8px; --sketch-height: 42%; }
   .transcript-frame.with-backdrop .welcome { margin-top: 6vh; }
 }
 

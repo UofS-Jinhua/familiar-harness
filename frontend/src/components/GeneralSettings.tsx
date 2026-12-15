@@ -170,8 +170,9 @@ function Thumbnail({ name }: { name: string }) {
 
 const KEPT_BACKGROUNDS = 5;
 
-/** The home page's background: the paper scene, or the user's own: blank or one of their last five pictures. The
- *  server stores each picture and switches the page to it; a sixth drops the one unused longest. */
+/** The home page's background: the architectural sketch (default), the paper scene, or the user's own: blank or
+ *  one of their last five pictures. The server stores each picture and switches the page to it; a sixth drops the
+ *  one unused longest. */
 function HomeSceneRow({ scene, onScene, background, backgrounds, onBlank }: {
   scene: HomeScene; onScene: (scene: HomeScene) => void; background: string; backgrounds: string[]; onBlank: () => void;
 }) {
@@ -197,12 +198,12 @@ function HomeSceneRow({ scene, onScene, background, backgrounds, onBlank }: {
   const full = backgrounds.length >= KEPT_BACKGROUNDS;
   return (
     <Row label={t("Home background", "首页背景")}
-      detail={<>{t("Paper-cut: layers of cut paper across the bottom, moonlit in the dark theme and ink on white in the light one; click the pond, the lanterns, the trees or the walker. Custom: a plain background, or one of the last five pictures you chose (PNG, JPEG, WebP or GIF, up to 25 MB) behind the whole page.",
-        "剪纸庭院随主题呈现日景或月夜，池塘、灯笼、树木和行人都可点击。自选：纯色背景，或最近选过的 5 张图片之一铺满首页（PNG、JPEG、WebP 或 GIF，最大 25 MB）。")}
+      detail={<>{t("Sketch: an architectural garden ink drawing across the bottom, dark ink on paper in the light theme and silver lines on charcoal in the dark one. Paper-cut: layers of cut paper, moonlit in the dark theme and ink on white in the light one; click the pond, the lanterns, the trees or the walker. Custom: a plain background, or one of the last five pictures you chose (PNG, JPEG, WebP or GIF, up to 25 MB) behind the whole page.",
+        "工图：底部的浮空花园建筑线稿，浅色为暖纸墨线，深色为炭黑银线。剪纸庭院：随主题呈现日景或月夜，池塘、灯笼、树木和行人都可点击。自选：纯色背景，或最近选过的 5 张图片之一铺满首页（PNG、JPEG、WebP 或 GIF，最大 25 MB）。")}
         {error && <span className="setting-error"> {error}</span>}</>}>
       <div className="setting-stack">
         <Segmented label={t("Home background", "首页背景")} value={scene} onChange={onScene}
-          options={[["paper", t("Paper-cut", "剪纸庭院")], ["custom", t("Custom", "自选")]]} />
+          options={[["sketch", t("Sketch", "工图")], ["paper", t("Paper-cut", "剪纸庭院")], ["custom", t("Custom", "自选")]]} />
         <input ref={file} type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden aria-label={t("Background picture", "背景图片")}
           onChange={(e) => void upload(e.target.files?.[0])} />
         {scene === "custom" && (

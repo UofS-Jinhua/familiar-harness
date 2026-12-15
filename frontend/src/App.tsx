@@ -15,7 +15,7 @@ import { OpenSubSessionContext, SubStreamsContext, subStreamsReducer } from "./c
 import { ConfirmHost, confirmAction } from "./components/ConfirmDialog";
 import { GitInitDialog } from "./components/GitInitDialog";
 import { ReviewMenu, reviewerFor, suggestsCloudReviewer } from "./components/ReviewMenu";
-import { HomeView, PaperScene, type HomeScene, type WallpaperMode } from "./components/HomeView";
+import { HomeView, PaperScene, SketchScene, type HomeScene, type WallpaperMode } from "./components/HomeView";
 import { ImageGenMenu } from "./components/ImageGenMenu";
 import { EditorGroup } from "./components/EditorGroup";
 import { FileTree } from "./components/FileTree";
@@ -580,7 +580,7 @@ export function App() {
   const wallpaper: WallpaperMode = settings.home_wallpaper === "still" ? "still" : "animated";
   // The server moves older choices (blank, image, home_wallpaper=off) to custom when it starts (background_api.py).
   const homeBackgrounds: string[] = Array.isArray(settings.home_backgrounds) ? settings.home_backgrounds.filter((n: unknown) => typeof n === "string") : [];
-  const homeScene: HomeScene = settings.home_scene === "custom" ? "custom" : "paper";
+  const homeScene: HomeScene = settings.home_scene === "paper" ? "paper" : settings.home_scene === "custom" ? "custom" : "sketch";
   const homeBackground = homeScene === "custom" && homeBackgrounds.includes(settings.home_background) ? settings.home_background as string : "";
   const toggleTheme = () => remember({ theme: dark ? "light" : "dark" });
   useLayoutEffect(() => {
@@ -1213,7 +1213,7 @@ export function App() {
             <Transcript key={selected ?? "new"} tasks={tasks} onOpenAttachment={setViewing} compact={inChat} maxCost={maxCost}
               onRetry={mode === "idle" ? (task) => run(task.task, taskAttachments(task.events)) : undefined}
               onContinue={mode === "idle" ? (task) => run(task.task, [], task.id) : undefined}
-              backdrop={homeScene === "paper" ? <PaperScene dark={dark} mode={wallpaper} /> : null}
+              backdrop={homeScene === "sketch" ? <SketchScene /> : homeScene === "paper" ? <PaperScene dark={dark} mode={wallpaper} /> : null}
               empty={recent === null && !workDir ? null
                 : inChat ? <ChatWelcome onExample={(value) => setSuggestion((s) => ({ text: value, n: (s?.n ?? 0) + 1 }))} />
                 : <Welcome repo={repo} location={options.location} base={options.base} />} />
@@ -1327,7 +1327,7 @@ export function App() {
           language, onLanguage: (value) => remember({ language: value }),
           wallpaper, onWallpaper: (value) => remember({ home_wallpaper: value === "animated" ? null : value }),
           scene: homeScene, background: homeBackground, backgrounds: homeBackgrounds,
-          onScene: (value) => remember({ home_scene: value === "paper" ? null : value }),
+          onScene: (value) => remember({ home_scene: value === "sketch" ? null : value }),
           onBlank: () => remember({ home_scene: "custom", home_background: null }),
           holidayRegions: calendarRegions(settings.home_holiday_regions),
           onHolidayRegions: (regions) => remember({ home_holiday_regions: regions }),

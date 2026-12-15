@@ -383,9 +383,29 @@ def test_home_page_explorer_sessions_and_general_settings(history, project, tmp_
     try:
         with ui_server(tmp_path) as url:
             with browser_page(url) as page:
-                # The window opens on the home page, with the paper scene across its bottom.
-                page.wait("!!document.querySelector('.home .home-hero')")
+                # The window opens on the home page, with the default ink sketch across its bottom.
+                page.wait("!!document.querySelector('.home.scene-sketch .home-hero')")
                 assert page.js("document.querySelector('.activity-bar [aria-label=Home]').getAttribute('aria-pressed')") == "true"
+                page.wait("""(() => {
+                    const el = document.querySelector('.home .sketch-scene');
+                    if (!el) return false;
+                    const s = getComputedStyle(el);
+                    return (s.maskImage || s.webkitMaskImage || '').includes('home-sketch');
+                })()""")
+                # Its ink changes with the theme, and View hides the cards while keeping the sketch.
+                ink_colors = {}
+                for theme in ("light", "dark"):
+                    put_settings(url, {"theme": theme})
+                    page.wait(f"document.documentElement.dataset.theme === '{theme}'")
+                    ink_colors[theme] = page.js("getComputedStyle(document.querySelector('.home .sketch-scene')).backgroundColor")
+                assert ink_colors["light"] != ink_colors["dark"], ink_colors
+                page.click(".home-hero-actions .home-chip")
+                page.wait("document.querySelector('.home').classList.contains('panels-hidden') && !!document.querySelector('.home .sketch-scene')")
+                page.click(".home-hero-actions .home-chip")
+                page.wait("!document.querySelector('.home').classList.contains('panels-hidden')")
+
+                # Switching to Paper-cut brings up the animated paper scene across the bottom.
+                put_settings(url, {"home_scene": "paper"})
                 page.wait("document.querySelectorAll('.paper-scene canvas').length >= 9")
                 page.wait(SCENE_SETTLED)
                 # Drawn, with nothing behind it: corners of the scene where no paper is stay transparent.
@@ -537,6 +557,10 @@ def test_home_page_explorer_sessions_and_general_settings(history, project, tmp_
                 page.wait("!document.querySelector('.settings-dialog')")
                 page.js("window.dispatchEvent(new KeyboardEvent('keydown', { key: ',', ctrlKey: true }))")
                 page.wait("document.querySelector('.settings-tab.active')?.innerText.trim() === 'General'")
+                # Sketch hides the paper animation setting and clears home_scene back to the default.
+                page.js("[...document.querySelectorAll('[aria-label=\"Home background\"] button')].find(b => b.innerText === 'Sketch').click()")
+                wait_setting(url, "home_scene", None)
+                page.wait("!document.querySelector('[aria-label=\"Home wallpaper\"]')")
                 # Custom instead: blank until a picture is chosen, and no animation setting to go with it.
                 page.js("[...document.querySelectorAll('[aria-label=\"Home background\"] button')].find(b => b.innerText === 'Custom').click()")
                 wait_setting(url, "home_scene", "custom")
@@ -567,7 +591,7 @@ def test_home_page_explorer_sessions_and_general_settings(history, project, tmp_
                 assert len(server_settings(url)["home_backgrounds"]) == 2
                 page.click(".settings-dialog [aria-label=Close]")
                 page.wait("!!document.querySelector('.home.no-wallpaper') && !document.querySelector('.home-picture')"
-                          " && !document.querySelector('.paper-scene')")
+                          " && !document.querySelector('.paper-scene') && !document.querySelector('.sketch-scene')")
                 # The title bar's button flips the theme.
                 theme = server_settings(url).get("theme")
                 page.click(".titlebar [aria-label^='Switch to the']")
@@ -773,8 +797,23 @@ def test_home_almanac_and_regional_holidays(history, tmp_path):
 def test_scene_follows_the_side_bar_and_sits_behind_empty_pages(history, project, tmp_path):
     with ui_server(tmp_path) as url:
         with browser_page(url) as page:
-            # The stored settings have arrived (the theme with them, and the scene drawn again for it).
-            put_settings(url, {"theme": "light"})
+            # Default Sketch scene also sits behind empty session and Chat pages, and vanishes once a session has tasks.
+            page.wait("!!document.querySelector('.home.scene-sketch .sketch-scene')")
+            page.workspace("Projects")
+            page.click(f'[aria-label="New session in {project.name}"]')
+            page.wait("!!document.querySelector('.transcript-frame.with-backdrop .sketch-scene')")
+            page.wait("[...document.querySelectorAll('.chat-row[role=treeitem]')].some(r => r.innerText.includes('Project history 4'))")
+            page.js("[...document.querySelectorAll('.chat-row[role=treeitem]')]"
+                    ".find(r => r.innerText.includes('Project history 4')).click()")
+            page.wait("document.querySelector('.main').innerText.includes('Project history answer 4')")
+            assert not page.js("!!document.querySelector('.sketch-scene') || !!document.querySelector('.paper-scene')")
+            page.workspace("Chat")
+            page.wait("!!document.querySelector('.transcript-frame.with-backdrop .sketch-scene')")
+            page.click(".activity-bar [aria-label=Home]")
+            page.wait("!!document.querySelector('.home.scene-sketch')")
+
+            # The stored settings have arrived (the theme and Paper-cut scene with them, drawn again for it).
+            put_settings(url, {"theme": "light", "home_scene": "paper"})
             page.wait("document.documentElement.dataset.theme === 'light'")
             page.wait("document.querySelectorAll('.home .paper-stage canvas').length >= 9")
             page.wait(SCENE_SETTLED)
