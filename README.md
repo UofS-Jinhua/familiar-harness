@@ -1,5 +1,7 @@
 # Familiar
 
+**English** | [中文](README.zh.md)
+
 A coding agent in the spirit of Claude Code and Codex, built for **local LLMs**: LM Studio, Ollama, llama.cpp, vLLM or anything else that speaks the OpenAI chat API, with cloud models as an option. It reads and edits code, runs commands and tests, and keeps each project session on its own git branch. Its layers follow [KISS Sorcar](https://github.com/ksenxx/kiss_ai).
 
 Familiar is designed around what local serving makes expensive. The system prompt and tool definitions stay fixed within a task and the conversation is append-only, so the server can keep reusing its cached prefix; rules act only at the tail of the conversation. A check log records the tests and other checks the agent runs, a later write through the file tools marks a passing check stale, finish gates can refuse a success claim while a check fails, and when the run ends Familiar stores its own verdict (`verified`, `unverified`, `failing` or `n/a`) beside the agent's claim.
