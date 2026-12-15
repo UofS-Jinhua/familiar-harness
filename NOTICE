@@ -18,4 +18,8 @@ The built web UI in src/familiar/server/static bundles third-party software:
 
 Their full license texts are in THIRD_PARTY_LICENSES.txt.
 
+assets/pets/deepseek (the DeepSeek desktop pet) is not under the Apache License: it adapts
+community art licensed under CC BY-NC-SA 4.0 and is itself licensed under CC BY-NC-SA 4.0
+(non-commercial). Attribution and license texts are in that folder (NOTICE.md).
+
 The design follows KISS Sorcar (https://github.com/ksenxx/kiss_ai).

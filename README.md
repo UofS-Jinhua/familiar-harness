@@ -20,7 +20,7 @@ The paper *Familiar: Measuring the Reliability and Cost of Completion Claims in 
 
 **About the comparison with the original code.** For the length of one test command, the program puts the files back as they were (in a git work tree only; it refuses when it cannot rebuild them safely) and then restores the agent's version. The agent's version is copied to a temporary `familiar-baseline-*` folder first, and that folder is kept if restoring fails. If the process is killed during that command, the work tree is left on the original code and the agent's version is in that folder. `FAMILIAR_RULES=all,-original-checks` turns the comparison off.
 
-**Left out of this repository:** the development notes (`docs/`, in Chinese, with the internal plan numbers such as `H27` that some code comments still mention), notes for coding agents, the desktop-pet sprite sheets (the pet feature runs without them; point the pet folder setting at a Codex-format pet to see one), and a writing experiment.
+**Left out of this repository:** the development notes (`docs/`, in Chinese, with the internal plan numbers such as `H27` that some code comments still mention), notes for coding agents, and a writing experiment.
 
 ## Requirements
 
@@ -87,8 +87,10 @@ The UI source is in `frontend/` (React, TypeScript, Vite); the built bundle in `
 
 ## Acknowledgements
 
-Koushik Sen's paper [KISS Sorcar: A Stupidly-Simple General-Purpose and Software Engineering AI Assistant](https://arxiv.org/abs/2604.23822) and its open-source implementation [ksenxx/kiss_ai](https://github.com/ksenxx/kiss_ai). Familiar's layers, continuing a task through handoff notes, a worktree branch per session, and the starting point for its memory design all come from there.
+- **KISS Sorcar:** Koushik Sen's paper [KISS Sorcar: A Stupidly-Simple General-Purpose and Software Engineering AI Assistant](https://arxiv.org/abs/2604.23822) and its open-source implementation [ksenxx/kiss_ai](https://github.com/ksenxx/kiss_ai). Familiar's layers, continuing a task through handoff notes, a worktree branch per session, and the starting point for its memory design all come from there.
+- **Usage Monitor:** Familiar's Monitor view (context breakdown, token usage and speed charts) takes inspiration from [yuhuan-dev/antigravity-usage-monitor](https://github.com/yuhuan-dev/antigravity-usage-monitor/tree/main).
+- **The desktop pets:** all five are drawn after the AI character design sheets that [上善无形](https://space.bilibili.com/4456176) posted on Bilibili. The DeepSeek whale girl also draws on the chibi design sheet in [YunYueSama/codex-deepseek-pet](https://github.com/YunYueSama/codex-deepseek-pet), the six-view sheets in [xiaoweigen/deepseek-dafeiyu-assets](https://github.com/xiaoweigen/deepseek-dafeiyu-assets) and the maid redesign by [ZipZipPipe](https://space.bilibili.com/4168597); the full attribution is in [its NOTICE](assets/pets/deepseek/NOTICE.md). These are unofficial fan adaptations and imply no endorsement by the creators.
 
 ## License
 
-[Apache License 2.0](LICENSE). The third-party components bundled with the UI (Monaco, Codicons, React and others) are listed in [NOTICE](NOTICE), with their license texts in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt).
+[Apache License 2.0](LICENSE). The third-party components bundled with the UI (Monaco, Codicons, React and others) are listed in [NOTICE](NOTICE), with their license texts in [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt). One exception: the DeepSeek desktop pet in `assets/pets/deepseek` adapts community art and is licensed under CC BY-NC-SA 4.0 (non-commercial); its attribution is in [its NOTICE](assets/pets/deepseek/NOTICE.md). Leave that folder out for commercial use.

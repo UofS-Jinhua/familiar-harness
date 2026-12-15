@@ -1,0 +1,20 @@
+{
+  "name": "Gemini",
+  "family": "gemini",
+  "states": [
+    "idle",
+    "waving",
+    "jumping",
+    "failed",
+    "waiting",
+    "running",
+    "review",
+    "running-right",
+    "stretch",
+    "fidget",
+    "sleep",
+    "poke",
+    "dragged",
+    "running-left"
+  ]
+}

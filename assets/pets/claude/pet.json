@@ -1,0 +1,13 @@
+{
+  "name": "Claude",
+  "family": "claude",
+  "states": [
+    "idle",
+    "waving",
+    "jumping",
+    "failed",
+    "waiting",
+    "running",
+    "review"
+  ]
+}

@@ -1,0 +1,14 @@
+{
+  "name": "DeepSeek",
+  "family": "deepseek",
+  "states": [
+    "idle",
+    "waving",
+    "jumping",
+    "failed",
+    "waiting",
+    "running",
+    "review"
+  ],
+  "credit": "CC BY-NC-SA 4.0 (not Apache-2.0); adapted from community whale-girl art, see NOTICE.md"
+}
