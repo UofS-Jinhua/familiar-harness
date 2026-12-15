@@ -15,6 +15,10 @@ and Qwen are the AI character design sheets that 上善无形 (https://space.bil
 Bilibili; DeepSeek's sources are listed in [deepseek/NOTICE.md](deepseek/NOTICE.md). A folder of the same name in `data/pets/`
 (or in a folder chosen in Settings → Desktop pet) takes precedence over these.
 
-Licensing: `deepseek` is licensed under CC BY-NC-SA 4.0, not under the project's Apache License, because it
-adapts community art under that license; see [deepseek/NOTICE.md](deepseek/NOTICE.md). The others follow
-the repository's license.
+Licensing: **none of the pet artwork in `assets/pets/` is covered by the project's Apache License 2.0.**
+`deepseek` adapts community art licensed under CC BY-NC-SA 4.0 and is itself licensed under CC BY-NC-SA 4.0
+(non-commercial); see [deepseek/NOTICE.md](deepseek/NOTICE.md). The other four (`claude`, `gemini`, `gpt`,
+`qwen`) are unofficial fan adaptations drawn from 上善无形's character design sheets and are included for
+non-commercial personal use only; rights to the underlying character designs remain with their creators
+(and any model names/marks with their respective owners). Leave `assets/pets/` out for commercial use or
+redistribution — Familiar runs without it.

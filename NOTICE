@@ -18,8 +18,12 @@ The built web UI in src/familiar/server/static bundles third-party software:
 
 Their full license texts are in THIRD_PARTY_LICENSES.txt.
 
-assets/pets/deepseek (the DeepSeek desktop pet) is not under the Apache License: it adapts
-community art licensed under CC BY-NC-SA 4.0 and is itself licensed under CC BY-NC-SA 4.0
-(non-commercial). Attribution and license texts are in that folder (NOTICE.md).
+The desktop pet artwork in assets/pets/ is not under the Apache License 2.0.
+assets/pets/deepseek adapts community art licensed under CC BY-NC-SA 4.0 and is itself
+licensed under CC BY-NC-SA 4.0 (non-commercial); attribution and license texts are in
+assets/pets/deepseek/NOTICE.md. The other four pets (claude, gemini, gpt, qwen) are
+unofficial fan adaptations of community character design sheets (see assets/pets/README.md)
+for non-commercial personal use only. Leave assets/pets/ out for commercial use or
+redistribution; Familiar runs without it.
 
 The design follows KISS Sorcar (https://github.com/ksenxx/kiss_ai).

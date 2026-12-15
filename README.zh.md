@@ -95,4 +95,4 @@ fam run -w path/to/project "测试挂了，找出 bug 并修好，不要改测�
 
 ## 许可证
 
-[Apache License 2.0](LICENSE)。随界面一起分发的第三方组件（Monaco、Codicons、React 等）列在 [NOTICE](NOTICE) 里，许可原文见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。例外：`assets/pets/deepseek` 里的 DeepSeek 桌面宠物改编自社区作品，按 CC BY-NC-SA 4.0（非商业）授权，署名见[它的 NOTICE](assets/pets/deepseek/NOTICE.md)；商用时去掉这个文件夹。
+[Apache License 2.0](LICENSE)。随界面一起分发的第三方组件（Monaco、Codicons、React 等）列在 [NOTICE](NOTICE) 里，许可原文见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。例外：`assets/pets/` 里的桌面宠物素材不在 Apache 2.0 覆盖范围内——其中 `assets/pets/deepseek` 改编自社区作品，按 CC BY-NC-SA 4.0（非商业）授权（署名见[它的 NOTICE](assets/pets/deepseek/NOTICE.md)）；其余四只为参考社区角色设定稿的非官方同人改编，仅限非商业个人使用（详见 [assets/pets/README.md](assets/pets/README.md)）。商业使用或再分发请去掉 `assets/pets/`，程序不依赖这些素材即可运行。
