@@ -31,6 +31,7 @@ from familiar.worktree.manager import (
     GENERATED_PATHSPECS,
     JUNK_PATHSPECS,
     MAX_DIFF_CHARS,
+    junk_pathspecs,
 )
 
 SNAPSHOT_DIR = "snapshots"
@@ -101,7 +102,8 @@ class Snapshot:
 
     def _record(self) -> str:
         """Stage the folder as it is now in the snapshot's own index; return the tree."""
-        listed = self._git("ls-files", "-z", "--others", "--exclude-standard", "--", ".", *JUNK_PATHSPECS).stdout
+        specs = junk_pathspecs(self.work_tree)
+        listed = self._git("ls-files", "-z", "--others", "--exclude-standard", "--", ".", *specs).stdout
         new = [p for p in listed.split("\0") if p]
         large = []
         for relative in new:
@@ -116,7 +118,7 @@ class Snapshot:
         if large:
             self.large = tuple(sorted({*self.large, *large}))
             _write_excludes(self.git_dir, self.work_tree, self.large)
-        self._git("add", "-A", "--", ".", *JUNK_PATHSPECS)
+        self._git("add", "-A", "--", ".", *specs)
         return self._git("write-tree").stdout.strip()
 
     def _now(self) -> str:
@@ -128,7 +130,7 @@ class Snapshot:
         with file_lock(_lock_path(self.git_dir)):
             return git.checkpoint(f"--git-dir={self.git_dir}", f"--work-tree={self.work_tree}",
                                   cwd=self.work_tree, task_id=task_id, steps=steps, parent=parent,
-                                  pathspecs=JUNK_PATHSPECS)
+                                  pathspecs=junk_pathspecs(self.work_tree))
 
     def changed_paths(self) -> list[str]:
         """Paths (relative to the folder) the task added, edited or deleted; a rename is both of its paths."""
@@ -139,7 +141,7 @@ class Snapshot:
         with file_lock(_lock_path(self.git_dir)):
             return git.checkpoint_diff(f"--git-dir={self.git_dir}", f"--work-tree={self.work_tree}",
                                        cwd=self.work_tree, before=before or self.tree, after=after,
-                                       pathspecs=JUNK_PATHSPECS, generated=GENERATED_PATHSPECS,
+                                       pathspecs=junk_pathspecs(self.work_tree), generated=GENERATED_PATHSPECS,
                                        limit=MAX_DIFF_CHARS)
 
     def diff(self, limit: int = MAX_DIFF_CHARS, base: str = "") -> str:
@@ -436,7 +438,7 @@ def init_repository(directory: str | Path, gitignore: str | None = DEFAULT_GITIG
     if gitignore and gitignore.strip() and not ignore.exists():
         ignore.write_text(gitignore if gitignore.endswith("\n") else gitignore + "\n", encoding="utf-8")
     git.git("config", DIRECT_KEY, "true", cwd=directory)
-    git.git("add", "-A", "--", ".", *JUNK_PATHSPECS, cwd=directory)
+    git.git("add", "-A", "--", ".", *junk_pathspecs(directory), cwd=directory)
     git.git(*git.identity_args(directory), "commit", "--quiet", "--no-verify", "--allow-empty", "-m", INIT_MESSAGE,
             cwd=directory)
     return git.head(directory)

@@ -10,7 +10,7 @@ from familiar.attachments import ATTACHMENT_DIR
 from familiar.config import is_scratch
 from familiar.procutil import quiet
 from familiar.tools.base import Tool, ToolError
-from familiar.tools.workspace import Workspace, is_binary
+from familiar.tools.workspace import Workspace, is_binary, is_venv_dir
 
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", ".venv", "venv", "node_modules", "__pycache__", ".la-worktrees", ATTACHMENT_DIR,
@@ -46,11 +46,17 @@ def list_files(start: Path, ws: Workspace | None = None) -> list[Path]:
     result = None if is_scratch(start) else _git_files(start)
     if result is not None and result.returncode == 0:
         names = [n for n in result.stdout.decode("utf-8", "replace").split("\0") if n]
-        kept = [n for n in names if not IGNORED_DIRS.intersection(n.split("/")[:-1])]
+        try:
+            custom_venvs = {e.name for e in os.scandir(start) if e.is_dir() and is_venv_dir(Path(e.path))}
+        except OSError:
+            custom_venvs = set()
+        ignored = IGNORED_DIRS | custom_venvs
+        kept = [n for n in names if not ignored.intersection(n.split("/")[:-1])]
         return sorted(p for p in (start / n for n in kept) if (ws is None or ws.can_read(p)) and p.is_file())
     found = []
     for dirpath, dirnames, filenames in os.walk(start):
         dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS
+                             and not is_venv_dir(Path(dirpath) / d)
                              and (ws is None or ws.can_read(Path(dirpath) / d)))
         found.extend(Path(dirpath) / f for f in sorted(filenames)
                      if ws is None or ws.can_read(Path(dirpath) / f))

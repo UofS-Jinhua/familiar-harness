@@ -23,6 +23,7 @@ from familiar.attachments import Attachment
 from familiar.models import make_client
 from familiar.models.registry import Registry, RegistryError, effective_thinking, select_effort
 from familiar.models.types import Cancelled, ModelError
+from familiar.tools.workspace import is_venv_dir
 
 logger = logging.getLogger(__name__)
 
@@ -136,7 +137,8 @@ def survey(root: Path) -> Survey:
     found.project = any(name in PROJECT_FILES and not is_dir for name, is_dir in top.items())
     found.notes = top.get("notes", False) or top.get("report", False)
     for current, dirs, files in os.walk(root):
-        dirs[:] = sorted(d for d in dirs if d.lower() not in SKIPPED_DIRS and not d.startswith("."))
+        dirs[:] = sorted(d for d in dirs if d.lower() not in SKIPPED_DIRS
+                         and not d.startswith(".") and not is_venv_dir(Path(current) / d))
         for name in sorted(files):
             seen += 1
             if seen > MAX_FILES:

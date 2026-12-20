@@ -75,14 +75,14 @@ class ConsoleInput:
                 self._answers = None
 
     def confirm(self, command: str, reason: str, kind: str = "command") -> bool | None:
-        """Ask each command or extension; cache paid web and GPU consent for the run."""
+        """Ask each command, global install or extension; cache paid web, GPU and hooks consent for the run."""
         if kind == "extend":
             try:
                 answer = self._next_line(f"[yellow]{command}[/] ({EXTEND_TIMEOUT}s) [y/N] ", EXTEND_TIMEOUT)
             except queue.Empty:
                 return None
             return answer.strip().lower() in ("y", "yes")
-        if kind == "command":
+        if kind in ("command", "global_install"):
             return self._next_line(f"[yellow]Allow[/] [bold]{command}[/]? It {reason}. [y/N] ").strip().lower() in ("y", "yes")
         with self._once:  # sub-agents running side by side wait for the one answer
             if kind not in self._answered:

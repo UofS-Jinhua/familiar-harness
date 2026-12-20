@@ -86,6 +86,7 @@ def store():
 
 
 def session(registry, project, store, events, **options):
+    options.setdefault("web", WebSettings(allow_hosts=["127.0.0.1"]))
     return ChatSession(registry, project, store=store, on_event=events.append, isolate=False,
                        model_commit_messages=False, edit_diagnostics=False, **options)
 
@@ -264,6 +265,7 @@ def test_handoff_keeps_taint_without_a_second_event(llm, registry, project, stor
 
 def test_yes_cli_approver_allows_the_command(llm, registry, project, site, capsys):
     registry.save()
+    WebSettings(allow_hosts=["127.0.0.1"]).save()
     fetch(llm, site)
     llm.add_tool_calls([("Bash", {"command": site.post()})])
     llm.add_tool_calls([FINISH])
@@ -281,7 +283,7 @@ def test_websearch_taints_and_truncates_source_once(llm, registry, project, stor
     fetch(llm, site)
     llm.add_tool_calls([FINISH])
     events = []
-    settings = WebSettings(search="searxng", url=site.url + "/search")
+    settings = WebSettings(search="searxng", url=site.url + "/search", allow_hosts=["127.0.0.1"])
     assert session(registry, project, store, events, web=settings).run("look up the project").success
     assert taints(events) == [{"type": "tainted", "tool": "WebSearch", "source": query[:200]}]
 
@@ -293,7 +295,7 @@ def test_errors_and_files_do_not_taint(llm, registry, project, store, site):
     llm.add_tool_calls([("Bash", {"command": site.post()})])
     llm.add_tool_calls([FINISH])
     events = []
-    settings = WebSettings(search="searxng", url=site.url + "/missing")
+    settings = WebSettings(search="searxng", url=site.url + "/missing", allow_hosts=["127.0.0.1"])
     chat = session(registry, project, store, events, web=settings)
     assert chat.run("look at project notes").success
     assert taints(events) == [] and site.posts == [b"payload"]

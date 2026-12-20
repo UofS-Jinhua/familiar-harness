@@ -65,7 +65,7 @@ from familiar.tools.shell_syntax import (
     shell_words,
 )
 from familiar.tools.testing import TEST_COMMAND_ENV, detect_test_command
-from familiar.tools.workspace import Workspace
+from familiar.tools.workspace import Workspace, is_venv_dir
 
 INTERPRETERS = {"python", "python3", "py", "node", "deno", "bun", "tsx", "ts-node"}
 SCRIPT_SUFFIXES = (".py", ".js", ".mjs", ".cjs", ".ts", ".mts")
@@ -156,7 +156,7 @@ class KeptFiles:
         found: dict[str, tuple[int, int]] = {}
         self._seen_dirs: set[str] = set()
         for folder, dirs, files in os.walk(self.root):
-            dirs[:] = [d for d in dirs if d not in UNKEPT_DIRS]
+            dirs[:] = [d for d in dirs if d not in UNKEPT_DIRS and not is_venv_dir(Path(folder) / d)]
             self._seen_dirs.add(Path(folder).relative_to(self.root).as_posix())
             for name in files:
                 path = Path(folder) / name

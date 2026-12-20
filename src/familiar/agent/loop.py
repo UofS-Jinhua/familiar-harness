@@ -701,7 +701,8 @@ class Agent:
                                             can_ask="AskUser" in self.tools, can_delegate="Task" in self.tools,
                                             can_browse="WebFetch" in self.tools, can_plan="Plan" in self.tools,
                                             skills=self._skills_text,
-                                            mode=self.mode, can_visual="Chart" in self.tools, instructions=instructions)
+                                            mode=self.mode, can_visual="Chart" in self.tools, instructions=instructions,
+                                            venv_candidates=self.workspace.venv_candidates())
         self._emit(
             "task_start", task=task, model=model.name, provider=self.resolved.provider.name,
             work_dir=str(self.workspace.root), thinking=self.resolved.thinking, effort=self.effort, vision=model.vision,

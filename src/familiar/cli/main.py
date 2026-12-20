@@ -322,7 +322,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     stop = threading.Event()
     console_input = ConsoleInput(console, lambda message: session.steer(message)) if interactive() else None
     if args.yes:
-        approver = lambda command, reason, kind="command": kind == "command"  # noqa: E731  (--yes spends nothing)
+        approver = lambda command, reason, kind="command": kind == "command"  # noqa: E731  (--yes spends nothing and installs nothing globally)
     else:
         approver = console_input.confirm if console_input is not None else None
     session = ChatSession(
@@ -711,6 +711,8 @@ def cmd_web_show(args: argparse.Namespace) -> int:
     chain = settings.chain()
     if not chain:
         console.print("web tools: on · search: [bold]off[/] (WebFetch only)")
+        if settings.allow_hosts:
+            console.print(f"allow_hosts: {', '.join(settings.allow_hosts)}")
         return 0
     parts = []
     for n, p in enumerate(chain, 1):
@@ -724,6 +726,8 @@ def cmd_web_show(args: argparse.Namespace) -> int:
         parts.append(desc)
     console.print("web tools: on · " + " → ".join(parts))
     console.print(f"results: default {settings.default_results} · fallback below {settings.fallback_min_results}")
+    if settings.allow_hosts:
+        console.print(f"allow_hosts: {', '.join(settings.allow_hosts)}")
     return 0
 
 
@@ -838,9 +842,11 @@ def cmd_ps(args: argparse.Namespace) -> int:
 
 
 def cmd_web_fetch(args: argparse.Namespace) -> int:
-    tool = next((t for t in make_web_tools(WebSettings.load()) if t.name == "WebFetch"), None)
+    loaded = WebSettings.load()
+    tool = next((t for t in make_web_tools(loaded) if t.name == "WebFetch"), None)
     if tool is None:
-        tool = next((t for t in make_web_tools(WebSettings(search="off")) if t.name == "WebFetch"))
+        tool = next((t for t in make_web_tools(WebSettings(search="off", allow_hosts=loaded.allow_hosts))
+                     if t.name == "WebFetch"))
     try:
         out = tool.call({"url": args.url, "start": args.start})
         if isinstance(out, ToolOutput):

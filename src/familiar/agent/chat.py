@@ -1013,7 +1013,8 @@ class ChatSession:
                 self.registry, workspace, self.store, self.chat_id, lambda: self.task_id, self._record,
                 approver=self.agent_options.get("approver"), stop_event=self.agent_options.get("stop_event"),
                 git_note=git_note, task_model=self.task_model, live=self._live,
-                edit_diagnostics=self.agent_options.get("edit_diagnostics", True), task_budget=self.budget,
+                edit_diagnostics=self.agent_options.get("edit_diagnostics", True),
+                web=self.agent_options.get("web"), task_budget=self.budget,
                 task_taint=self.taint, task_sources=self.sources,
             )
         reader = None

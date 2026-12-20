@@ -906,9 +906,19 @@ def _git_status(root: Path) -> str:
     return f"on branch {result.stdout.strip()}."
 
 
-def _python_status(venv: Path | None) -> str:
+from familiar.tools.workspace import is_conda_env, is_venv_dir
+
+
+def _python_status(venv: Path | None, candidates: tuple[Path, ...] = ()) -> str:
     if venv is not None:
-        return f"the project virtualenv ({venv.name}) is first on PATH, so python and pytest use it."
+        kind = "conda environment" if is_conda_env(venv) else "virtualenv"
+        return f"the project {kind} ({venv.name}) is first on PATH, so python and pytest use it."
+    if len(candidates) > 1:
+        names = ", ".join(p.name for p in candidates)
+        return (
+            f"multiple project Python environments found ({names}); none is put first on PATH automatically. "
+            "Use one of them directly (or set FAMILIAR_VENV); never install packages globally or create a new .venv."
+        )
     return (
         "no project virtualenv found. Never install packages globally; if packages are needed, "
         "create one with `python -m venv .venv` first."
@@ -946,10 +956,13 @@ def instruction_sources(directory: Path, root: Path) -> list[tuple[str, str]]:
         resolved = path.resolve()
         if not resolved.is_relative_to(root.resolve()):
             continue
-        if directory != root and EXCLUDED_INSTRUCTION_DIRS.intersection(
-            part.casefold() for part in resolved.relative_to(root.resolve()).parts
-        ):
-            continue
+        if directory != root:
+            rel_parts = resolved.relative_to(root.resolve()).parts
+            if EXCLUDED_INSTRUCTION_DIRS.intersection(part.casefold() for part in rel_parts):
+                continue
+            cur = root.resolve()
+            if any(is_venv_dir(cur := cur / part) for part in rel_parts[:-1]):
+                continue
         if not path.is_file():
             continue
         text = path.read_text(encoding="utf-8", errors="replace").rstrip()
@@ -1095,7 +1108,8 @@ BOUNDARY_RULE = (
 def build_system_prompt(root: Path, git_note: str | None = None, venv: Path | None = None,
                         can_ask: bool = False, can_delegate: bool = False, can_browse: bool = False,
                         can_plan: bool = False, skills: str = "", mode: str = "code",
-                        can_visual: bool = False, instructions: list[Instruction] | None = None) -> str:
+                        can_visual: bool = False, instructions: list[Instruction] | None = None,
+                        venv_candidates: tuple[Path, ...] = ()) -> str:
     """Return the system prompt for working directory *root*.
 
     Args:
@@ -1131,7 +1145,7 @@ def build_system_prompt(root: Path, git_note: str | None = None, venv: Path | No
         prompt += (WEB_RULE if can_browse else "") + (ASK_RULE + STORY_QUESTIONS_RULE if can_ask else "")
     elif mode == "research":
         prompt = RESEARCH_SYSTEM.format(
-            root=root, shell=shell, python=_python_status(venv), notes=NOTES_DIR, report=REPORT_DIR,
+            root=root, shell=shell, python=_python_status(venv, venv_candidates), notes=NOTES_DIR, report=REPORT_DIR,
             document_reading=DOCUMENT_LIST_READING if feature("document-list") else GLOB_READING,
             ask=(RESEARCH_DELEGATE_RULE if can_delegate else "") + (WEB_RULE if can_browse else "")
             + (ASK_RULE if can_ask else ""),
@@ -1140,7 +1154,7 @@ def build_system_prompt(root: Path, git_note: str | None = None, venv: Path | No
         prompt = SYSTEM_TEMPLATE.format(
             root=root,
             shell=shell,
-            python=_python_status(venv),
+            python=_python_status(venv, venv_candidates),
             git=git_note or _git_status(root),
             outline=PLAN_RULE if can_plan else OUTLINE_RULE,
             ask=(DELEGATE_RULE if can_delegate else "") + (WEB_RULE if can_browse else "") + (ASK_RULE if can_ask else ""),

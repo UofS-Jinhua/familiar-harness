@@ -199,7 +199,8 @@ def test_web_fetch_counts_but_search_and_user_links_do_not(llm, registry, projec
     answer = f"[read]({site.url}/). [search]({searched}). {UNREAD_URL}； {supplied}/#from-user"
     finish(llm, answer)
     finish(llm, answer)
-    chat = session(registry, project, store, web=WebSettings(search="searxng", url=site.url + "/search"))
+    chat = session(registry, project, store, web=WebSettings(search="searxng", url=site.url + "/search",
+                                                             allow_hosts=["127.0.0.1"]))
     result = chat.run(f"Look up the project, and mention {supplied}.")
     assert result.verdict == "citation problems"
     assert (result.citations["web_read"], result.citations["web_cited"]) == (1, 1)
@@ -215,7 +216,8 @@ def test_subagent_fetch_counts_as_the_main_tasks_source(llm, registry, project, 
     llm.add_tool_calls([("WebFetch", {"url": site.url})])
     finish(llm, "Project documentation read.")
     finish(llm, f"The project documentation is at {site.url}.")
-    result = session(registry, project, store, mode="code").run("Find the documentation for the project.")
+    result = session(registry, project, store, mode="code",
+                     web=WebSettings(allow_hosts=["127.0.0.1"])).run("Find the documentation for the project.")
     assert result.verdict == "n/a"
     assert (result.citations["web_read"], result.citations["web_cited"]) == (1, 1)
 
@@ -230,7 +232,7 @@ def test_chat_checks_web_sources_in_ordinary_text_replies(llm, registry, project
     llm.add_tool_calls([("WebFetch", {"url": site.url})])
     llm.add_text(f"Here are two sources: {site.url} and {UNREAD_URL}")
     llm.add_text(f"Here is the source: {site.url}")
-    chat = session(registry, project, store, mode="chat")
+    chat = session(registry, project, store, mode="chat", web=WebSettings(allow_hosts=["127.0.0.1"]))
     result = chat.run("Tell me about this project.")
     assert len(refusals(store, chat)) == 1
     assert result.verdict == "n/a"

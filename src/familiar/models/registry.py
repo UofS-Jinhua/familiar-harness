@@ -33,13 +33,15 @@ _LOCAL_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa", ".ts.net")
 
 def is_local_url(url: str) -> bool:
     """Whether *url* points at this computer or the local network rather than a cloud service."""
-    host = (urlparse(url).hostname or "").lower()
+    host = (urlparse(url).hostname or "").lower().rstrip(".")
     if host in ("localhost", "") or host.endswith(_LOCAL_SUFFIXES):
         return True
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
         return "." not in host  # a bare machine name on the LAN
+    if isinstance(address, ipaddress.IPv6Address) and address.ipv4_mapped is not None:
+        address = address.ipv4_mapped
     return address.is_private or address.is_loopback or address.is_link_local or address in _CGNAT
 
 

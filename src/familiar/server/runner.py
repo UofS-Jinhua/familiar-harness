@@ -91,8 +91,8 @@ class Approvals:
         self._answered: dict[str, bool] = {}
 
     def ask(self, command: str, reason: str, kind: str = "command") -> bool | None:
-        """Ask the page; paid web and GPU consent is cached, commands and extensions are asked each time."""
-        if kind in ("command", "extend"):
+        """Ask the page; paid web, GPU and hooks consent is cached, commands, global installs and extensions ask each time."""
+        if kind in ("command", "global_install", "extend"):
             return self._ask(command, reason, kind)
         with self._once:  # sub-agents running side by side wait for the one answer instead of each asking
             if kind not in self._answered:

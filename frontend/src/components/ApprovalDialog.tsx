@@ -5,9 +5,8 @@ export interface ApprovalRequest {
   id: string;
   command: string;
   reason: string;
-  // "command" (the default); "paid_web": a paid DeepSeek search or fetch; "gpu": pictures on the user's ComfyUI
-  // machine; "hooks": a project's .familiar/hooks.yaml, new or changed (H12). These are asked once per task;
-  // "extend" asks every time with its own deadline.
+  // "command" (the default) and "global_install" (system/global tool installs, never auto-approved by --yes)
+  // ask every time; "paid_web", "gpu" and "hooks" are asked once per task; "extend" asks every time with its deadline.
   kind?: string;
   expires_at?: number;
 }
@@ -45,6 +44,7 @@ function onceMeta(kind?: string): { title: Words; deny: Words; allow: Words } | 
 export function ApprovalDialog({ request, onAnswer }: { request: ApprovalRequest; onAnswer: (allow: boolean) => void }) {
   const t = useText();
   const extend = request.kind === "extend";
+  const globalInstall = request.kind === "global_install";
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
     if (!extend) return;
@@ -56,7 +56,7 @@ export function ApprovalDialog({ request, onAnswer }: { request: ApprovalRequest
   return (
     <div className="modal-backdrop">
       <div className="modal approval" role="alertdialog" aria-labelledby="approval-title">
-        <div className="modal-head"><strong id="approval-title">{extend ? t("Continue this task?", "继续这个任务？") : once ? t(...once.title) : t("Allow this command?", "允许运行这条命令？")}</strong></div>
+        <div className="modal-head"><strong id="approval-title">{extend ? t("Continue this task?", "继续这个任务？") : once ? t(...once.title) : globalInstall ? t("Allow this global installation?", "允许全局安装软件或工具？") : t("Allow this command?", "允许运行这条命令？")}</strong></div>
         <p className="approval-reason">{extend ? request.reason : once ? t(`This ${request.reason}.`, `需要确认的原因：${request.reason}`)
           : t(`The agent wants to run a command that ${request.reason}.`, `助手想运行下面的命令。需要确认的原因：${request.reason}`)}</p>
         <pre className="command" tabIndex={0} aria-label={extend ? t("Extension request", "延长请求") : t("Command to approve", "待批准的命令")}>{request.command}</pre>

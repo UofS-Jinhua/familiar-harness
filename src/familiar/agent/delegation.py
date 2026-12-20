@@ -19,6 +19,7 @@ from familiar.agent.subtask import MAX_SUBTASK_STEPS, SUBAGENT_ROLE, SUBTASK_PRO
 from familiar.models.registry import Registry
 from familiar.store import Store
 from familiar.tools.shell import Approver
+from familiar.tools.web import WebSettings
 from familiar.tools.workspace import Workspace
 
 HEADLINE_CHARS = 72
@@ -44,7 +45,9 @@ def _own_workspace(parent: Workspace) -> Workspace:
     caught: ``staleness`` compares the content hash, not just the fact of a read.
     """
     return Workspace(parent.root, venv_roots=parent.venv_roots, protected_roots=parent.protected_roots,
-                     hidden_env=parent.hidden_env, background=parent.background, read_roots=parent.read_roots)
+                     hidden_env=parent.hidden_env, background=parent.background, read_roots=parent.read_roots,
+                     _pinned_venv=parent._pinned_venv, _venv_locked=parent._venv_locked,
+                     _initial_venvs=parent._initial_venvs)
 
 
 def make_delegate(
@@ -62,6 +65,7 @@ def make_delegate(
     task_model: Callable[[], str | None] = lambda: None,
     live: EventSink | None = None,
     edit_diagnostics: bool = True,
+    web: WebSettings | None = None,
     task_budget: Budget,
     task_taint: Taint,
     task_sources: WebSources,
@@ -82,7 +86,7 @@ def make_delegate(
             recorded=instructions, opening=SUBTASK_PROMPT.format(instructions=instructions),
             headline=_headline(instructions), read_only=read_only, budget=budget, max_steps=MAX_SUBTASK_STEPS,
             approver=approver, stop_event=stop_event, git_note=git_note, live=live, edit_diagnostics=edit_diagnostics,
-            task_budget=task_budget, task_taint=task_taint, task_sources=task_sources,
+            web=web, task_budget=task_budget, task_taint=task_taint, task_sources=task_sources,
         )
         if isinstance(result, Exception):
             return f"The sub-agent failed: {result}. Do this yourself."
@@ -145,6 +149,7 @@ def run_child(
     read_only: bool, budget: int, max_steps: int, approver: Approver | None = None,
     stop_event: threading.Event | None = None, git_note: str | None = None, mode: str = "code",
     skills: list | None = None, document: str = "", live: EventSink | None = None, edit_diagnostics: bool = True,
+    web: WebSettings | None = None,
     task_budget: Budget,
     task_taint: Taint,
     task_sources: WebSources,
@@ -171,7 +176,8 @@ def run_child(
         registry, _own_workspace(workspace), role=role, model=model, thinking=thinking, on_event=record,
         max_steps=max_steps, max_sessions=1, git_note=git_note, approver=approver,
         stop_event=stop_event, read_only=read_only, context_limit=budget, mode=mode, skills=skills,
-        edit_diagnostics=edit_diagnostics, task_budget=task_budget, task_taint=task_taint, task_sources=task_sources,
+        web=web, edit_diagnostics=edit_diagnostics, task_budget=task_budget, task_taint=task_taint,
+        task_sources=task_sources,
     )
     child["id"] = child_id = store.add_task(
         chat_id, recorded, agent.resolved.model.name, str(workspace.root), parent_id=parent_id or "", effort=agent.effort,

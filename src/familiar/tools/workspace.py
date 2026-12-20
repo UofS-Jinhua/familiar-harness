@@ -4,12 +4,16 @@ import hashlib
 import locale
 import os
 import re
+import sys
 from pathlib import Path
 
+from familiar.config import env as config_env
 from familiar.procutil import Background
 from familiar.tools.base import ToolError
 
 _MSYS_DRIVE = re.compile(r"^/([a-zA-Z])(/.*)?$")
+VENV_ENV = "FAMILIAR_VENV"
+_SKIP_VENV_SCAN = frozenset({".git", ".hg", ".svn", "node_modules", "__pycache__", ".la-worktrees", ".la-attachments", "tmp"})
 
 
 def _resolved(path: Path) -> Path:
@@ -47,12 +51,141 @@ def _digest(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
-def find_venv(directories: list[Path]) -> Path | None:
-    """The first ``.venv`` or ``venv`` directory found in *directories*, in order."""
+def is_conda_env(path: Path) -> bool:
+    """Whether *path* is an in-project conda prefix environment (contains ``conda-meta/``)."""
+    try:
+        return path.is_dir() and (path / "conda-meta").is_dir()
+    except OSError:
+        return False
+
+
+def is_venv_dir(path: Path) -> bool:
+    """Whether *path* is a local Python environment directory (``pyvenv.cfg`` or ``conda-meta/``)."""
+    try:
+        return path.is_dir() and ((path / "pyvenv.cfg").is_file() or (path / "conda-meta").is_dir())
+    except OSError:
+        return False
+
+
+def venv_bin_dirs(venv: Path, *, platform: str | None = None) -> list[Path]:
+    """Executable/DLL directories to prepend to PATH for *venv*, in order.
+
+    Windows conda prefix environments place ``python.exe`` at the environment root, shared DLLs in
+    ``Library/bin``, and entry-point scripts (``pip``, ``pytest``) in ``Scripts``. Standard virtualenvs
+    use ``Scripts`` on Windows and ``bin`` on POSIX; POSIX conda environments use ``bin`` as well.
+    """
+    win = (sys.platform == "win32") if platform is None else (platform == "win32")
+    if is_conda_env(venv) and win:
+        return [venv, venv / "Library" / "bin", venv / "Scripts"]
+    return [venv / ("Scripts" if win else "bin")]
+
+
+def venv_program_in(venv: Path, name: str, *, platform: str | None = None) -> Path | None:
+    """Locate *name* inside *venv*, accounting for Windows conda root python and Scripts/bin layouts."""
+    win = (sys.platform == "win32") if platform is None else (platform == "win32")
+    conda = is_conda_env(venv)
+    if win:
+        candidates = (
+            [venv / f"{name}.exe", venv / "Scripts" / f"{name}.exe", venv / "Scripts" / name, venv / "bin" / name]
+            if conda else [venv / "Scripts" / f"{name}.exe", venv / "Scripts" / name, venv / "bin" / name]
+        )
+    else:
+        candidates = (
+            [venv / "bin" / name, venv / f"{name}.exe", venv / "Scripts" / f"{name}.exe"]
+            if conda else [venv / "bin" / name, venv / "Scripts" / f"{name}.exe"]
+        )
+    for path in candidates:
+        try:
+            if path.is_file():
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def is_usable_venv(path: Path, *, platform: str | None = None) -> bool:
+    """Whether *path* is a Python environment directory with a usable Python interpreter."""
+    if not is_venv_dir(path):
+        return False
+    return (venv_program_in(path, "python", platform=platform) is not None
+            or venv_program_in(path, "python3", platform=platform) is not None)
+
+
+def _custom_venvs(directory: Path, *, platform: str | None = None) -> list[Path]:
+    """Immediate subdirectories of *directory* that are usable Python environments, sorted by name."""
+    found: list[Path] = []
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        return found
+    for entry in entries:
+        if entry.name in _SKIP_VENV_SCAN:
+            continue
+        child = Path(entry.path)
+        try:
+            if not entry.is_dir(follow_symlinks=True):
+                continue
+        except OSError:
+            continue
+        if is_usable_venv(child, platform=platform):
+            found.append(child)
+    found.sort(key=lambda p: p.name.lower())
+    return found
+
+
+def _resolve_venv_override(override: str, directories: list[Path], *, platform: str | None = None) -> Path | None:
+    """Resolve ``FAMILIAR_VENV`` against *directories* (relative name/path) or as an explicit path."""
+    raw = override.strip().strip('"').strip("'")
+    if not raw:
+        return None
+    candidate = Path(os.path.expanduser(raw))
+    if candidate.is_absolute():
+        resolved = _resolved(candidate)
+        if resolved.is_dir() and (is_venv_dir(resolved) or resolved.name in (".venv", "venv")):
+            return resolved
+        return None
+    for directory in directories:
+        target = _resolved(directory / candidate)
+        if target.is_dir() and (is_venv_dir(target) or target.name in (".venv", "venv") or is_usable_venv(target, platform=platform)):
+            return target
+    return None
+
+
+def list_venvs(directories: list[Path], *, platform: str | None = None) -> list[Path]:
+    """All usable top-level Python environments across *directories*, deduplicated and in search order."""
+    seen: set[Path] = set()
+    found: list[Path] = []
+    for directory in directories:
+        for child in _custom_venvs(directory, platform=platform):
+            key = _resolved(child)
+            if key not in seen:
+                seen.add(key)
+                found.append(child)
+    return found
+
+
+def find_venv(directories: list[Path], *, override: str | None = None, platform: str | None = None) -> Path | None:
+    """Select the project Python environment across *directories*, in priority order.
+
+    Priority: ``FAMILIAR_VENV`` override > conventional ``.venv`` / ``venv`` > a single custom-named
+    environment (``pyvenv.cfg`` or ``conda-meta/`` with a Python interpreter) in that directory. When a
+    directory holds multiple custom-named environments and no conventional or explicit choice applies,
+    returns ``None`` rather than guessing.
+    """
+    chosen = config_env(VENV_ENV) if override is None else override
+    if chosen.strip():
+        explicit = _resolve_venv_override(chosen, directories, platform=platform)
+        if explicit is not None:
+            return explicit
     for directory in directories:
         for name in (".venv", "venv"):
             if (directory / name).is_dir():
                 return directory / name
+        custom = _custom_venvs(directory, platform=platform)
+        if len(custom) == 1:
+            return custom[0]
+        if len(custom) > 1:
+            return None
     return None
 
 
@@ -78,7 +211,9 @@ class Workspace:
 
     def __init__(self, root: str | Path, venv_roots: list[Path] | None = None,
                  protected_roots: list[Path] | None = None, hidden_env: set[str] | None = None,
-                 background: Background | None = None, read_roots: list[Path] | None = None):
+                 background: Background | None = None, read_roots: list[Path] | None = None,
+                 *, _pinned_venv: Path | None = None, _venv_locked: bool | None = None,
+                 _initial_venvs: tuple[Path, ...] | None = None):
         self.root = _resolved(Path(root))
         # Shared with the sub-agents, which get their own Workspace: one task, one set of leftovers.
         self.background = background if background is not None else Background()
@@ -87,17 +222,61 @@ class Workspace:
         self.hidden_env: set[str] = set(hidden_env or ())
         self.read_roots = [_resolved(Path(p)) for p in read_roots or []]
         self._seen: dict[Path, tuple[str, str]] = {}
+        search_dirs = [self.root, *self.venv_roots]
+        if _venv_locked is not None:
+            self._pinned_venv: Path | None = _pinned_venv
+            self._venv_locked = _venv_locked
+            self._initial_venvs: tuple[Path, ...] = _initial_venvs or ()
+        else:
+            initial = find_venv(search_dirs)
+            candidates = tuple(list_venvs(search_dirs))
+            self._initial_venvs = candidates
+            if initial is not None:
+                self._pinned_venv = initial
+                self._venv_locked = True
+            elif len(candidates) > 1:
+                # Multiple existing environments: pin to None so creating `.venv` later cannot silently win.
+                self._pinned_venv = None
+                self._venv_locked = True
+            else:
+                self._pinned_venv = None
+                self._venv_locked = False
 
     def venv(self) -> Path | None:
-        """The virtualenv commands should use, if any."""
-        return find_venv([self.root, *self.venv_roots])
+        """The Python environment commands should use, pinned once found at or after task start."""
+        if self._venv_locked:
+            if self._pinned_venv is not None and self._pinned_venv.is_dir():
+                return self._pinned_venv
+            return None
+        found = find_venv([self.root, *self.venv_roots])
+        if found is not None:
+            self._pinned_venv = found
+            self._venv_locked = True
+            return found
+        return None
 
-    def venv_program(self, name: str) -> Path | None:
-        """The program *name* in the project's virtualenv, if it is installed there."""
+    def venv_candidates(self) -> tuple[Path, ...]:
+        """Known environments for prompts and guards: the pinned one, or multiple ambiguous ones."""
+        active = self.venv()
+        if active is not None:
+            return (active,)
+        return self._initial_venvs
+
+    def has_existing_venv(self) -> bool:
+        """Whether the workspace already has an active or ambiguous Python environment."""
+        return self.venv() is not None or len(self._initial_venvs) > 1
+
+    def venv_bin_dirs(self, *, platform: str | None = None) -> list[Path]:
+        """PATH directories for the active project environment, if any."""
+        venv = self.venv()
+        return venv_bin_dirs(venv, platform=platform) if venv is not None else []
+
+    def venv_program(self, name: str, *, platform: str | None = None) -> Path | None:
+        """The program *name* in the project's virtualenv/conda environment, if it is installed there."""
         venv = self.venv()
         if venv is None:
             return None
-        return next((p for p in (venv / "Scripts" / f"{name}.exe", venv / "bin" / name) if p.is_file()), None)
+        return venv_program_in(venv, name, platform=platform)
 
     def resolve(self, path: str) -> Path:
         """Turn a model-supplied path (relative, absolute, ``~`` or ``/c/...``) into an absolute path."""

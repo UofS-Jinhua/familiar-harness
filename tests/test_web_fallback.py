@@ -118,7 +118,7 @@ def test_no_key_or_nobody_to_ask_means_no_fallback(web):
 
 def test_a_page_that_needs_javascript_or_cannot_be_fetched_is_read_by_deepseek(web):
     asked = Asked(True)
-    fetch = tools(WebSettings(fallback="deepseek"), asked)["WebFetch"]
+    fetch = tools(WebSettings(fallback="deepseek", allow_hosts=["127.0.0.1"]), asked)["WebFetch"]
 
     out = fetch.call({"url": f"{web.url}/app"})
     assert out.source == "DeepSeek"
@@ -130,7 +130,7 @@ def test_a_page_that_needs_javascript_or_cannot_be_fetched_is_read_by_deepseek(w
     with pytest.raises(ToolError, match="image/png"):  # the wrong kind of file is not a failure to fetch
         fetch.call({"url": f"{web.url}/logo.png"})
     assert web.hits["/ds/fetch"] == 2
-    assert "Rendered" not in tools(WebSettings(fallback="deepseek"), Asked(False))["WebFetch"].call(
+    assert "Rendered" not in tools(WebSettings(fallback="deepseek", allow_hosts=["127.0.0.1"]), Asked(False))["WebFetch"].call(
         {"url": f"{web.url}/app"}).text
 
 
@@ -302,6 +302,7 @@ def test_web_fetch_falls_back_through_exa_tavily_and_deepseek_in_order(web):
             SearchProvider("tavily", ask=False),
             SearchProvider("deepseek", ask=True),
         ],
+        allow_hosts=["127.0.0.1"],
     )
     fetch = tools(settings, asked)["WebFetch"]
 
@@ -340,6 +341,7 @@ def test_local_urls_never_fall_back_to_cloud_fetch_apis(monkeypatch, isolated_ho
             SearchProvider("tavily", ask=False),
             SearchProvider("deepseek", ask=True),
         ],
+        allow_hosts=["127.0.0.1"],
     )
     fetch = tools(settings, asked)["WebFetch"]
 

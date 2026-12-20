@@ -43,6 +43,8 @@ def set_model_schema(agent):
 
 def test_local_and_cloud_urls():
     assert is_local_url("http://localhost:1234/v1") and is_local_url("http://192.168.1.5:1234/v1")
+    assert is_local_url("http://localhost.:1234/v1") and is_local_url("http://studio.local.:1234/v1")
+    assert is_local_url("http://[::ffff:127.0.0.1]:1234/v1")
     assert is_local_url("http://100.101.102.103:1234/v1")  # Tailscale
     assert is_local_url("http://gpu-box:8080/v1") and is_local_url("http://studio.local:1234")
     assert not is_local_url("https://generativelanguage.googleapis.com/v1beta/openai")

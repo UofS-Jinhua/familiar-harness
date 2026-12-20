@@ -91,3 +91,41 @@ def test_long_approval_keeps_buttons_visible_and_command_scrollable(
     assert outside.exists() == allow
     if allow:
         assert outside.read_text() == "approved"
+
+
+@pytest.mark.parametrize("language,expected_title", [
+    ("en", "Allow this global installation?"),
+    ("zh-Hans", "允许全局安装软件或工具？"),
+])
+def test_global_install_approval_asks_every_time_and_localizes_title(
+    registry, llm, project, tmp_path, language, expected_title
+):
+    registry.save()
+    store = Store()
+    store.open_folder(project)
+    store.save_settings({"workspace_area": "projects", "projects_dir": str(project), "language": language})
+    store.close()
+    # Both commands trigger global_install; `false && ...` short-circuits so allowing the first runs nothing
+    # while proving end-to-end that an allowed global_install is NOT cached for the second one.
+    llm.add_tool_calls([("Bash", {"command": "false && winget install jqlang.jq"})])
+    llm.add_tool_calls([("Bash", {"command": "choco install ripgrep"})])
+    llm.add_tool_calls([("finish", {"success": True, "summary": "Done"})])
+    with ui_server(tmp_path) as url, browser_page(url) as page:
+        parts = urlsplit(url)
+        token = parts.fragment.removeprefix("token=")
+        with connect(f"ws://{parts.netloc}/ws?token={token}", max_size=None) as ws:
+            ws.recv()
+            ws.send(json.dumps({"type": "run", "work_dir": str(project), "task": "Install tools"}))
+            for expected_cmd, button in (
+                ("false && winget install jqlang.jq", ".approval .primary"),
+                ("choco install ripgrep", ".approval .danger"),
+            ):
+                request = wait_for(ws, "approval_request")
+                assert request["kind"] == "global_install"
+                assert request["command"] == expected_cmd
+                page.wait("!!document.querySelector('.modal.approval')")
+                title = page.js("document.querySelector('#approval-title')?.textContent?.trim()")
+                assert title == expected_title
+                page.click(button)
+                page.wait("!document.querySelector('.modal.approval')")
+            wait_for(ws, "task_finished")

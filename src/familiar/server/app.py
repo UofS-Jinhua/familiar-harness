@@ -694,6 +694,9 @@ def create_app(token: str | None = None, store: Store | None = None, static_dir:
         fallback_min = (body["fallback_min_results"]
                         if "fallback_min_results" in body and body["fallback_min_results"] is not None
                         else current.fallback_min_results)
+        allow_hosts = (body["allow_hosts"]
+                       if "allow_hosts" in body and body["allow_hosts"] is not None
+                       else current.allow_hosts)
         try:
             keys_to_save: list[tuple[str, str]] = []
             if "providers" in body:
@@ -717,13 +720,15 @@ def create_app(token: str | None = None, store: Store | None = None, static_dir:
                             raise ValueError(f"{p.backend} takes no API key")
                         keys_to_save.append((p.key_env, key_val))
                 settings = WebSettings(enabled=bool(body.get("enabled", True)), providers=providers,
-                                       default_results=default_results, fallback_min_results=fallback_min)
+                                       default_results=default_results, fallback_min_results=fallback_min,
+                                       allow_hosts=allow_hosts)
             else:
                 settings = WebSettings(enabled=bool(body.get("enabled", True)), search=str(body.get("search") or ""),
                                        url=str(body.get("url") or "").strip(),
                                        api_key_env=str(body.get("api_key_env") or "").strip(),
                                        fallback=str(body.get("fallback") or ""),
-                                       default_results=default_results, fallback_min_results=fallback_min)
+                                       default_results=default_results, fallback_min_results=fallback_min,
+                                       allow_hosts=allow_hosts)
                 if str(body.get("api_key") or "").strip():
                     if not settings.key_env:
                         raise ValueError(f"{settings.search} takes no API key")

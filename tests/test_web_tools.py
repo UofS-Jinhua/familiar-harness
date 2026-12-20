@@ -207,7 +207,7 @@ def tools(settings):
 
 
 def test_a_page_comes_back_as_its_readable_text_with_links(web):
-    fetch = tools(WebSettings())["WebFetch"]
+    fetch = tools(WebSettings(allow_hosts=["127.0.0.1"]))["WebFetch"]
 
     out = fetch.call({"url": f"{web.url}/moved"})
     text = out.text
@@ -230,13 +230,13 @@ def test_a_page_without_a_main_part_keeps_everything_but_the_chrome():
 
 
 def test_a_page_in_gbk_is_read_by_its_meta_charset(web):
-    out = tools(WebSettings())["WebFetch"].call({"url": f"{web.url}/gbk"})
+    out = tools(WebSettings(allow_hosts=["127.0.0.1"]))["WebFetch"].call({"url": f"{web.url}/gbk"})
     assert out.source == "direct"
     assert out.text.startswith("投机解码\n") and "草稿模型先猜，目标模型一次验证。" in out.text
 
 
 def test_a_long_page_is_read_in_parts_and_downloaded_once(web):
-    fetch = tools(WebSettings())["WebFetch"]
+    fetch = tools(WebSettings(allow_hosts=["127.0.0.1"]))["WebFetch"]
 
     first = fetch.call({"url": f"{web.url}/long.txt"}).text
     assert "line 00000" in first and f"showing 0–{PAGE_CHARS:,}" in first
@@ -249,13 +249,13 @@ def test_a_long_page_is_read_in_parts_and_downloaded_once(web):
 
 
 def test_a_pdf_is_read_as_its_text(web):
-    text = tools(WebSettings())["WebFetch"].call({"url": f"{web.url}/paper.pdf"}).text
+    text = tools(WebSettings(allow_hosts=["127.0.0.1"]))["WebFetch"].call({"url": f"{web.url}/paper.pdf"}).text
     assert text.startswith("PDF, 2 pages\n")
     assert "--- page 1 ---\nSpeculative decoding" in text and "Results table" in text
 
 
 def test_what_cannot_be_read_says_why(web):
-    fetch = tools(WebSettings())["WebFetch"]
+    fetch = tools(WebSettings(allow_hosts=["127.0.0.1"]))["WebFetch"]
     with pytest.raises(ToolError, match="image/png"):
         fetch.call({"url": f"{web.url}/logo.png"})
     with pytest.raises(ToolError, match="HTTP 404"):
@@ -346,6 +346,7 @@ def test_the_settings_decide_which_tools_exist(isolated_home, registry, project)
 
 
 def test_a_task_reads_a_page_and_the_prompt_says_to_look_things_up(isolated_home, llm, registry, project, web):
+    WebSettings(allow_hosts=["127.0.0.1"]).save()
     llm.add_tool_calls([("WebFetch", {"url": f"{web.url}/article"})])
     llm.add_tool_calls([("finish", {"success": True, "summary": "The target model verifies drafts in one batch."})])
     events = []

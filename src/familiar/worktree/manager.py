@@ -28,6 +28,7 @@ from pathlib import Path
 
 from familiar.attachments import ATTACHMENT_DIR
 from familiar.fsutil import remove_tree
+from familiar.tools.workspace import is_venv_dir
 from familiar.worktree import git
 from familiar.worktree.lock import file_lock
 
@@ -60,15 +61,44 @@ JUNK_PATHSPECS = (
 )
 
 
-def is_junk(relative: str) -> bool:
+def _top_exclude_spec(name: str) -> str:
+    """Git exclude pathspec for top-level *name*, using a leading character class when safe."""
+    escaped = "".join(f"\\{c}" if c in "*?[]\\" else c for c in name)
+    if name and name[0] not in "*?[]\\":
+        rest = "".join(f"\\{c}" if c in "*?[]\\" else c for c in name[1:])
+        return f":(exclude,glob)[{name[0]}]{rest}/**"
+    return f":(exclude,glob){escaped}/**"
+
+
+def junk_pathspecs(directory: Path) -> tuple[str, ...]:
+    """``JUNK_PATHSPECS`` plus any custom-named top-level Python environments in *directory*."""
+    extra: list[str] = []
+    try:
+        entries = list(os.scandir(directory))
+    except OSError:
+        entries = []
+    for entry in entries:
+        if entry.name in JUNK_TOP_DIRS:
+            continue
+        try:
+            if entry.is_dir(follow_symlinks=False) and is_venv_dir(Path(entry.path)):
+                extra.append(_top_exclude_spec(entry.name))
+        except OSError:
+            continue
+    return (*JUNK_PATHSPECS, *sorted(extra)) if extra else JUNK_PATHSPECS
+
+
+def is_junk(relative: str, root: Path | None = None) -> bool:
     """Whether a repository-relative path (``/``-separated) is junk that must not travel."""
     parts = relative.rstrip("/").split("/")
     return (
         any(part in JUNK_DIRS for part in parts)
         or parts[0] in JUNK_TOP_DIRS
+        or (root is not None and bool(parts[0]) and is_venv_dir(root / parts[0]))
         or relative.endswith(JUNK_SUFFIXES)
         or parts[-1].lower() in JUNK_NAMES
     )
+
 
 # What a worktree may hold outside its branch and still lose nothing when the folder goes (H29): what an
 # install, a build or a test run puts back. ``keep`` commits everything else that git does not ignore.
@@ -79,10 +109,12 @@ REBUILDABLE_SUFFIXES = (*JUNK_SUFFIXES, ".pyo", ".log", ".egg-info", ".egg-info/
 REBUILDABLE_NAMES = (*JUNK_NAMES, ".ds_store", "thumbs.db", ".coverage")
 
 
-def rebuildable(relative: str) -> bool:
+def rebuildable(relative: str, root: Path | None = None) -> bool:
     """Whether a path git leaves out of the branch is something the project can make again."""
     parts = relative.rstrip("/").split("/")
-    return (any(part in REBUILDABLE_DIRS for part in parts) or relative.endswith(REBUILDABLE_SUFFIXES)
+    return (any(part in REBUILDABLE_DIRS for part in parts)
+            or (root is not None and bool(parts[0]) and is_venv_dir(root / parts[0]))
+            or relative.endswith(REBUILDABLE_SUFFIXES)
             or parts[-1].lower() in REBUILDABLE_NAMES)
 
 
@@ -192,7 +224,7 @@ def copy_uncommitted(repo: Path, destination: Path) -> None:
     """Reproduce the working-tree changes of *repo* (edits, new files and folders, deletions, renames)
     in *destination*, skipping junk such as an unignored ``.venv``."""
     for entry in git.status_entries(repo, untracked="normal"):
-        if is_junk(entry.path):
+        if is_junk(entry.path, repo):
             continue
         if entry.original:
             _remove(destination / entry.original)
@@ -312,14 +344,15 @@ def working_diff(worktree: ChatWorktree, limit: int = MAX_DIFF_CHARS, base: str 
     directory = worktree.path
     if not (directory / ".git").exists():
         return ""
-    git.git("add", "-N", "--", ".", *JUNK_PATHSPECS, cwd=directory, check=False)
-    return git.review_diff(revs=(base,) if base else (), cwd=directory, pathspecs=JUNK_PATHSPECS,
+    specs = junk_pathspecs(directory)
+    git.git("add", "-N", "--", ".", *specs, cwd=directory, check=False)
+    return git.review_diff(revs=(base,) if base else (), cwd=directory, pathspecs=specs,
                            generated=GENERATED_PATHSPECS, limit=limit)
 
 
 def _stage(directory: Path) -> bool:
     """Stage every change except junk; return whether anything is staged."""
-    git.git("add", "-A", "--", ".", *JUNK_PATHSPECS, cwd=directory)
+    git.git("add", "-A", "--", ".", *junk_pathspecs(directory), cwd=directory)
     return not git.succeeds("diff", "--cached", "--quiet", cwd=directory)
 
 
@@ -346,25 +379,26 @@ def checkpoint(worktree: ChatWorktree, task_id: str, steps: list[int], parent: s
     """Save a step boundary without changing the chat branch, its index or files."""
     with _lock(worktree.repo):
         return git.checkpoint(cwd=worktree.path, task_id=task_id, steps=steps,
-                              parent=parent or git.head(worktree.path), pathspecs=JUNK_PATHSPECS)
+                              parent=parent or git.head(worktree.path), pathspecs=junk_pathspecs(worktree.path))
 
 
 def changed_since(worktree: ChatWorktree, ref: str) -> list[str]:
     with _lock(worktree.repo):
-        return git.changed_since(cwd=worktree.path, ref=ref, pathspecs=JUNK_PATHSPECS)
+        return git.changed_since(cwd=worktree.path, ref=ref, pathspecs=junk_pathspecs(worktree.path))
 
 
 def changed_paths(worktree: ChatWorktree, base: str) -> list[str]:
     """Paths changed since *base*, the author's code only: built bundles and lock files are not counted."""
     with _lock(worktree.repo):
-        return git.changed_paths(cwd=worktree.path, base=base, pathspecs=JUNK_PATHSPECS + GENERATED_PATHSPECS)
+        return git.changed_paths(cwd=worktree.path, base=base,
+                                 pathspecs=junk_pathspecs(worktree.path) + GENERATED_PATHSPECS)
 
 
 def checkpoint_diff(worktree: ChatWorktree, before: str, after: str) -> str:
     with _lock(worktree.repo):
         return git.checkpoint_diff(cwd=worktree.path, before=before or git.head(worktree.path),
-                                   after=after, pathspecs=JUNK_PATHSPECS, generated=GENERATED_PATHSPECS,
-                                   limit=MAX_DIFF_CHARS)
+                                   after=after, pathspecs=junk_pathspecs(worktree.path),
+                                   generated=GENERATED_PATHSPECS, limit=MAX_DIFF_CHARS)
 
 
 def delete_checkpoints(repo: Path, task_ids: list[str]) -> None:
@@ -443,8 +477,8 @@ def local_only(directory: Path) -> list[str]:
     listed = git.out("ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--directory", cwd=directory)
     found = [p for p in listed.split("\0") if p]
     untracked = git.out("ls-files", "-z", "--others", "--exclude-standard", "--directory", cwd=directory)
-    found += [p for p in untracked.split("\0") if p and is_junk(p)]
-    return sorted({p for p in found if not rebuildable(p)})
+    found += [p for p in untracked.split("\0") if p and is_junk(p, directory)]
+    return sorted({p for p in found if not rebuildable(p, directory)})
 
 
 def keep_if_recoverable(worktree: ChatWorktree, message_for: MessageFor, busy: Callable[[], bool],

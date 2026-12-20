@@ -12,6 +12,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -21,7 +22,7 @@ from urllib.parse import unquote, urlsplit
 from familiar.procutil import Running, kill_tree, new_group
 from familiar.tools.base import Tool, ToolError
 from familiar.tools.shell_syntax import Word, command_name, path_words, shell_commands, shell_words
-from familiar.tools.workspace import Workspace
+from familiar.tools.workspace import Workspace, is_conda_env, venv_bin_dirs
 
 # (what, reason, kind="command") -> allowed. Another kind ("paid_web") is a question the server asks once
 # per task: the first answer stands for the task and its sub-agents.
@@ -34,6 +35,13 @@ MAX_TIMEOUT = 1800
 MAX_OUTPUT_CHARS = 8000
 
 _MSYS_DRIVE = re.compile(r"^/([a-zA-Z])(/.*)?$")
+_TEMP_VAR_RE = re.compile(r"(?:\$\{?(?:TMPDIR|TEMP|TMP)\}?|%(?:TEMP|TMP)%)(?![A-Za-z0-9_])", re.IGNORECASE)
+_PYTHON_BIN_RE = re.compile(r"^(?:python(?:\d+(?:\.\d+)*)?|py)$")
+_PIP_BIN_RE = re.compile(r"^pip(?:\d+(?:\.\d+)*)?$")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_PREFIXES = frozenset({"if", "then", "else", "elif", "do", "!", "command", "exec", "nohup", "time"})
+_SUDO_VALUE_FLAGS = frozenset({"-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-T", "-U"})
+GLOBAL_INSTALL = "global_install"  # asked every time like "command", never auto-approved by --yes
 _RISKY = [
     (re.compile(r"\bgit\s+push\b"), "pushes to a remote"),
     (re.compile(r"\bgit\s+(switch|rebase|merge)(?![-\w])"), "switches, rebases or merges branches"),
@@ -218,8 +226,17 @@ def command_env(ws: Workspace) -> dict[str, str]:
         parts = [p for p in parts if own_prefix not in Path(p).resolve().parents]
     venv = ws.venv()
     if venv is not None:
-        parts.insert(0, str(venv / ("Scripts" if sys.platform == "win32" else "bin")))
-        env["VIRTUAL_ENV"] = str(venv)
+        parts = [str(d) for d in venv_bin_dirs(venv)] + parts
+        if is_conda_env(venv):
+            env["CONDA_PREFIX"] = str(venv)
+        else:
+            env["VIRTUAL_ENV"] = str(venv)
+    env["PIP_USER"] = "0"
+    env["UV_SYSTEM_PYTHON"] = "false"
+    if venv is not None and is_conda_env(venv):
+        env.pop("PIP_REQUIRE_VIRTUALENV", None)
+    else:
+        env["PIP_REQUIRE_VIRTUALENV"] = "1"
     env["PATH"] = os.pathsep.join(parts)
     env.update(
         LC_ALL="C.UTF-8",
@@ -428,6 +445,476 @@ def _running_note(ws: Workspace) -> str:
             + "; ".join(f"#{r.number} `{r.command[:80]}` ({_pids(r)})" for r in running) + ".")
 
 
+def _unwrap_command(group: list[Word]) -> tuple[str, list[str]]:
+    """Return ``(program_name, args)`` for *group*, skipping shell keywords, env assignments and sudo."""
+    words = [w for w in group if not w.operator]
+    i = 0
+    while i < len(words):
+        val = words[i].value
+        if val in _SHELL_PREFIXES or _ENV_ASSIGN_RE.match(val):
+            i += 1
+            continue
+        base = val.replace("\\", "/").rsplit("/", 1)[-1].lower().removesuffix(".exe")
+        if base == "env":
+            i += 1
+            while i < len(words):
+                arg = words[i].value
+                if arg == "--":
+                    i += 1
+                    break
+                if arg in ("-u", "-C", "-S") and i + 1 < len(words):
+                    i += 2
+                elif arg.startswith("-") or _ENV_ASSIGN_RE.match(arg):
+                    i += 1
+                else:
+                    break
+            continue
+        if base == "sudo":
+            i += 1
+            while i < len(words):
+                arg = words[i].value
+                if arg == "--":
+                    i += 1
+                    break
+                if arg in _SUDO_VALUE_FLAGS and i + 1 < len(words):
+                    i += 2
+                elif arg.startswith("-"):
+                    i += 1
+                else:
+                    break
+            continue
+        return base, [w.value for w in words[i + 1:]]
+    return "", []
+
+
+def _system_temp_roots() -> list[Path]:
+    """Resolved roots of the operating system's temporary directories."""
+    candidates = [Path(tempfile.gettempdir())]
+    if sys.platform != "win32":
+        candidates.extend((Path("/tmp"), Path("/var/tmp")))
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for p in candidates:
+        for variant in (p, p.resolve()):
+            if variant not in seen:
+                seen.add(variant)
+                roots.append(variant)
+    return roots
+
+
+def _is_relative_escape(candidate: str) -> bool:
+    """Whether *candidate* is a relative path (like ``../x``) rather than an explicit temp root path."""
+    norm = candidate.replace("\\", "/")
+    if norm.startswith(("/", "~")) or (sys.platform == "win32" and re.match(r"^[A-Za-z]:/", norm)):
+        return False
+    return True
+
+
+def _is_system_temp_dest(dest: Path, raw_candidate: str, ws: Workspace) -> bool:
+    """Whether an outside destination *dest* is targeting the OS temp folder (not a sibling of a temp workspace)."""
+    if _is_relative_escape(raw_candidate):
+        return False
+    norm = raw_candidate.replace("\\", "/").lower()
+    if sys.platform == "win32" and (norm == "/tmp" or norm.startswith("/tmp/")):
+        return True
+    roots = _system_temp_roots()
+    dest_res = dest.resolve()
+    if not any(dest_res.is_relative_to(root) for root in roots):
+        return False
+    # If the workspace itself lives inside system temp (e.g. pytest tmp_path or /tmp/myproj), a path inside
+    # the workspace's immediate parent (a sibling test file) is an ordinary outside path, not a /tmp target.
+    ws_in_temp = any(ws.root.is_relative_to(root) for root in roots)
+    if ws_in_temp and ws.root.parent != ws.root and dest_res != ws.root.parent and dest_res.is_relative_to(ws.root.parent):
+        return False
+    return True
+
+
+def _mktemp_outside(args: list[str], cwd: Path, ws: Workspace) -> bool:
+    """Whether a ``mktemp`` invocation creates files outside *ws* (in system temp by default)."""
+    if any(a in ("-h", "--help", "-V", "--version") for a in args):
+        return False
+    explicit_dir: str | None = None
+    has_t = False
+    positionals: list[str] = []
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            positionals.extend(args[i + 1:])
+            break
+        if arg == "-p":
+            if i + 1 < len(args):
+                explicit_dir = args[i + 1]
+                i += 2
+                continue
+            return True
+        if arg.startswith("-p") and len(arg) > 2:
+            explicit_dir = arg[2:]
+            i += 1
+            continue
+        if arg == "--tmpdir":
+            # Bare `--tmpdir` with no =DIR uses $TMPDIR / /tmp.
+            return True
+        if arg.startswith("--tmpdir="):
+            value = arg.split("=", 1)[1]
+            if not value:
+                return True
+            explicit_dir = value
+            i += 1
+            continue
+        if arg.startswith("-") and arg != "-":
+            if arg == "-t" or (not arg.startswith("--") and "t" in arg[1:]):
+                has_t = True
+            i += 1
+            continue
+        positionals.append(arg)
+        i += 1
+    if explicit_dir is not None:
+        dest = _cd_target(explicit_dir, cwd)
+        return dest is None or not ws.contains(dest)
+    if positionals and not has_t:
+        template = positionals[-1].replace("\\", "/")
+        if "/" in template:
+            dest = _cd_target(template, cwd)
+            return dest is None or not ws.contains(dest)
+    return True
+
+
+def system_temp_reason(command: str, ws: Workspace) -> str | None:
+    """Refuse commands that use the OS temp directory (``/tmp``, ``$TEMP``, ``mktemp``) instead of ``./tmp/``."""
+    cwd = ws.root
+    groups = shell_commands(null_redirects(command))
+    lone = (not any(c in command for c in "$`\\\r") and "[[" not in command
+            and not any(word.operator for word in shell_words(command)) and _lone_venv_python(groups, ws))
+    for group in groups:
+        tokens = [word.value for word in group]
+        name, args = _unwrap_command(group)
+        if name == "mktemp" and _mktemp_outside(args, cwd, ws):
+            return (f"leaves the working directory {ws.root} because `mktemp` creates files in the system temp folder. "
+                    "Pass `-p ./tmp` (for example `mkdir -p ./tmp && mktemp -d -p ./tmp`) or create files directly "
+                    "under ./tmp/ inside the working directory instead "
+                    "(no approval needed, Read/Grep works, and ./tmp/ is excluded from git commits).")
+        for word in path_words(group):
+            if lone and word is group[0]:
+                continue
+            token = word.value.replace("\\", "/")
+            candidate = token.split("=", 1)[-1] if "=" in token else token
+            single_quoted = len(word.source) >= 2 and word.source[0] == "'" and word.source[-1] == "'"
+            if not single_quoted and _TEMP_VAR_RE.search(candidate):
+                return (f"leaves the working directory {ws.root} to use the system temp folder ({word.source!r}). "
+                        "Put scratch files in ./tmp/ inside the working directory instead "
+                        "(no approval needed, Read/Grep works, and ./tmp/ is excluded from git commits).")
+            if sys.platform == "win32" and command_name(group) == "taskkill" and candidate.upper() in (
+                "//F", "//T", "//PID", "//IM", "//FI", "//S", "//U", "//P", "//?"
+            ):
+                continue
+            drive_path = sys.platform == "win32" and re.match(r"^[A-Za-z]:/", candidate)
+            if not drive_path and re.match(r"^[A-Za-z][\w+.-]*://", candidate):
+                if not candidate.lower().startswith("file://"):
+                    continue
+                url = urlsplit(candidate)
+                candidate = unquote(f"//{url.netloc}{url.path}" if url.netloc else url.path)
+                if sys.platform == "win32" and re.match(r"^/[A-Za-z]:/", candidate):
+                    candidate = candidate[1:]
+            if candidate in ("/dev/null", "//") or candidate.startswith("-"):
+                continue
+            if "/" not in candidate and candidate not in ("..", "~") and not _is_link(cwd / candidate):
+                continue
+            dest = _cd_target(candidate, cwd)
+            if dest is not None and not ws.contains(dest) and _is_system_temp_dest(dest, candidate, ws):
+                return (f"leaves the working directory {ws.root} to use the system temp folder ({word.source!r}). "
+                        "Put scratch files in ./tmp/ inside the working directory instead "
+                        "(no approval needed, Read/Grep works, and ./tmp/ is excluded from git commits).")
+        if tokens and tokens[0] in ("cd", "pushd"):
+            target = next((t for t in tokens[1:] if not t.startswith("-")), "~")
+            if _TEMP_VAR_RE.search(target):
+                return (f"leaves the working directory {ws.root} to use the system temp folder ({target!r}). "
+                        "Put scratch files in ./tmp/ inside the working directory instead "
+                        "(no approval needed, Read/Grep works, and ./tmp/ is excluded from git commits).")
+            dest = _cd_target(target, cwd)
+            if dest is not None:
+                if not ws.contains(dest) and _is_system_temp_dest(dest, target, ws):
+                    src = next((w.source for w in group if w.value == target), target)
+                    return (f"leaves the working directory {ws.root} to use the system temp folder ({src!r}). "
+                            "Put scratch files in ./tmp/ inside the working directory instead "
+                            "(no approval needed, Read/Grep works, and ./tmp/ is excluded from git commits).")
+                if ws.contains(dest):
+                    cwd = dest
+    return None
+
+
+def _venv_create_targets(name: str, args: list[str]) -> list[str]:
+    """Target directory paths of a virtualenv/conda-prefix creation command, or ``[]``."""
+    if any(a in ("-h", "--help", "-V", "--version") for a in args):
+        return []
+    sub_args: list[str] | None = None
+    default_target: str | None = None
+    value_flags: set[str] = set()
+    if _PYTHON_BIN_RE.match(name):
+        for i, arg in enumerate(args):
+            if arg == "-m" and i + 1 < len(args) and args[i + 1] in ("venv", "virtualenv"):
+                sub_args = args[i + 2:]
+                value_flags = {"--prompt", "-p", "--python", "--creator", "--seeder", "--app-data", "--activators"}
+                break
+            if arg.startswith("-m") and arg[2:] in ("venv", "virtualenv"):
+                sub_args = args[i + 1:]
+                value_flags = {"--prompt", "-p", "--python", "--creator", "--seeder", "--app-data", "--activators"}
+                break
+    elif name == "virtualenv":
+        sub_args = args
+        value_flags = {"--prompt", "-p", "--python", "--creator", "--seeder", "--app-data", "--activators"}
+    elif name == "uv" and args[:1] == ["venv"]:
+        sub_args = args[1:]
+        default_target = ".venv"
+        value_flags = {"-p", "--python", "--prompt", "--link-mode", "--cache-dir", "--directory", "--project"}
+    elif name in ("conda", "mamba", "micromamba") and args[:1] == ["create"]:
+        for i, arg in enumerate(args[1:], 1):
+            if arg in ("-p", "--prefix") and i + 1 < len(args):
+                return [args[i + 1]]
+            if arg.startswith("--prefix="):
+                val = arg.split("=", 1)[1]
+                return [val] if val else []
+        return []
+    if sub_args is None:
+        return []
+    targets: list[str] = []
+    i = 0
+    while i < len(sub_args):
+        arg = sub_args[i]
+        if arg == "--":
+            targets.extend(sub_args[i + 1:])
+            break
+        if arg in value_flags:
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        targets.append(arg)
+        i += 1
+    if not targets and default_target is not None:
+        return [default_target]
+    return targets
+
+
+def duplicate_venv_reason(command: str, ws: Workspace) -> str | None:
+    """Refuse creating a new project virtualenv when the project already has one (throwaway ``./tmp/`` envs allowed)."""
+    if not ws.has_existing_venv():
+        return None
+    cwd = ws.root
+    for group in shell_commands(null_redirects(command)):
+        tokens = [word.value for word in group]
+        name, args = _unwrap_command(group)
+        for target in _venv_create_targets(name, args):
+            dest = _cd_target(target, cwd)
+            if dest is not None and ws.contains(dest):
+                parts = dest.relative_to(ws.root).parts
+                if parts and parts[0] == "tmp":
+                    continue  # throwaway test virtualenvs under ./tmp/ are fine
+            active = ws.venv()
+            if active is not None:
+                return (f"would create another Python environment ({target!r}) when this project already uses "
+                        f"{ws.display(active)}. Use the existing environment instead "
+                        "(throwaway test virtualenvs may still be created under ./tmp/).")
+            names = ", ".join(ws.display(p) for p in ws.venv_candidates())
+            return (f"would create a new Python environment ({target!r}) when this project already has environments "
+                    f"({names}). Use one of them instead (or set FAMILIAR_VENV; throwaway test virtualenvs may still "
+                    "be created under ./tmp/).")
+        if tokens and tokens[0] in ("cd", "pushd"):
+            target = next((t for t in tokens[1:] if not t.startswith("-")), "~")
+            dest = _cd_target(target, cwd)
+            if dest is not None and ws.contains(dest):
+                cwd = dest
+    return None
+
+
+def _has_flag(args: list[str], *flags: str) -> bool:
+    for arg in args:
+        if arg in flags:
+            return True
+        if any(arg.startswith(f + "=") for f in flags if f.startswith("--")):
+            return True
+    return False
+
+
+def _first_subcommand(args: list[str], value_flags: frozenset[str] = frozenset()) -> tuple[str, list[str]]:
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            return "", []
+        if arg in value_flags and i + 1 < len(args):
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        return arg.lower(), args[i + 1:]
+    return "", []
+
+
+def _pip_args(name: str, args: list[str]) -> list[str] | None:
+    if _PIP_BIN_RE.match(name):
+        return args
+    if _PYTHON_BIN_RE.match(name):
+        for i, arg in enumerate(args):
+            if arg == "-m" and i + 1 < len(args) and _PIP_BIN_RE.match(args[i + 1]):
+                return args[i + 2:]
+            if arg.startswith("-m") and _PIP_BIN_RE.match(arg[2:]):
+                return args[i + 1:]
+    if name == "uv" and args[:1] == ["pip"]:
+        return args[1:]
+    return None
+
+
+def _git_config_is_mutating(args: list[str]) -> bool:
+    """Whether ``git config`` arguments modify config rather than reading it."""
+    read_only = {"--get", "--get-all", "--get-regexp", "--get-urlmatch", "--list", "-l",
+                 "--show-origin", "--show-scope", "--name-only", "-h", "--help"}
+    mutating = {"--unset", "--unset-all", "--add", "--replace-all", "--remove-section",
+                "--rename-section", "-e", "--edit"}
+    if any(a in mutating for a in args):
+        return True
+    if any(a in read_only for a in args):
+        return False
+    # `git config set/unset` (git 2.46+ subcommands) or positional `key value`
+    positionals: list[str] = []
+    value_flags = {"-f", "--file", "--blob", "--type", "--default"}
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--":
+            positionals.extend(args[i + 1:])
+            break
+        if arg in value_flags and i + 1 < len(args):
+            i += 2
+            continue
+        if arg.startswith("-"):
+            i += 1
+            continue
+        positionals.append(arg)
+        i += 1
+    if not positionals:
+        return False
+    if positionals[0] in ("set", "unset"):
+        return True
+    if positionals[0] in ("get", "list"):
+        return False
+    return len(positionals) >= 2
+
+
+def global_mutation_reason(command: str) -> str | None:
+    """Refuse global package/config writes that have direct project-local alternatives."""
+    for group in shell_commands(null_redirects(command)):
+        name, args = _unwrap_command(group)
+        if not name or any(a in ("-h", "--help", "-V", "--version") for a in args):
+            continue
+        if name in ("npm", "pnpm"):
+            sub, rest = _first_subcommand(args)
+            is_global = ("-g" in args or "--global" in args or "--location=global" in args
+                         or any(args[i] == "--location" and i + 1 < len(args) and args[i + 1] == "global"
+                                for i in range(len(args))))
+            if is_global and sub in ("install", "i", "add", "uninstall", "remove", "rm", "un", "update", "up", "link"):
+                return (f"modifies global {name} packages. Use local `{name} install <pkg>` for project dependencies, "
+                        "or `npx` / `npm install --prefix ./tmp/tools <pkg>` for one-off tools.")
+            if is_global and sub == "config":
+                action, _ = _first_subcommand(rest)
+                if action in ("set", "delete", "rm", "edit"):
+                    return f"modifies global {name} configuration. Use a project-local .npmrc or per-command flags instead."
+        elif name == "yarn":
+            sub, rest = _first_subcommand(args)
+            if sub == "global":
+                action, _ = _first_subcommand(rest)
+                if action in ("add", "remove", "upgrade"):
+                    return ("modifies global yarn packages. Use local `yarn add <pkg>` for project dependencies, "
+                            "or `npx` / `npm install --prefix ./tmp/tools <pkg>` for one-off tools.")
+        elif name == "git":
+            sub, rest = _first_subcommand(args, frozenset({"-C", "-c", "--git-dir", "--work-tree"}))
+            if sub == "config" and _has_flag(rest, "--global", "--system") and _git_config_is_mutating(rest):
+                return "modifies global or system git configuration. Use `git config --local ...` inside this repository instead."
+        elif name == "setx":
+            return ("permanently modifies Windows user or system environment variables. "
+                    "Set variables for the single command instead (e.g. `VAR=value cmd`).")
+        pip = _pip_args(name, args)
+        if pip is not None:
+            sub, rest = _first_subcommand(pip)
+            if sub in ("install", "uninstall") and _has_flag(pip, "--user", "--system", "--break-system-packages"):
+                return ("installs or modifies Python packages outside a project virtualenv "
+                        "(--user/--system/--break-system-packages). Use the project virtualenv "
+                        "(or create one with `python -m venv .venv` first) without those flags.")
+            if sub == "config" and _has_flag(rest, "--global", "--user"):
+                action, _ = _first_subcommand(rest)
+                if action in ("set", "unset", "edit"):
+                    return "modifies global or user pip configuration. Pass command-line flags or environment variables instead."
+    return None
+
+
+def _conda_prefix_inside(args: list[str], cwd: Path, ws: Workspace) -> bool:
+    """Whether a conda/mamba command explicitly targets an environment prefix inside *ws*."""
+    prefix: str | None = None
+    for i, arg in enumerate(args):
+        if arg in ("-p", "--prefix") and i + 1 < len(args):
+            prefix = args[i + 1]
+            break
+        if arg.startswith("--prefix="):
+            prefix = arg.split("=", 1)[1]
+            break
+    if not prefix:
+        return False
+    dest = _cd_target(prefix, cwd)
+    return dest is not None and ws.contains(dest)
+
+
+def global_install_reason(command: str, ws: Workspace) -> str | None:
+    """System-level or global tool installations: require interactive approval every time (never auto-approved by -y)."""
+    cwd = ws.root
+    for group in shell_commands(null_redirects(command)):
+        tokens = [word.value for word in group]
+        name, args = _unwrap_command(group)
+        if not name or any(a in ("-h", "--help", "-V", "--version") for a in args):
+            if tokens and tokens[0] in ("cd", "pushd"):
+                target = next((t for t in tokens[1:] if not t.startswith("-")), "~")
+                dest = _cd_target(target, cwd)
+                if dest is not None and ws.contains(dest):
+                    cwd = dest
+            continue
+        if name == "pipx":
+            sub, _ = _first_subcommand(args)
+            if sub in ("install", "inject", "upgrade", "upgrade-all", "uninstall", "reinstall"):
+                return "installs or changes global tools (pipx)"
+        elif name == "uv":
+            sub, rest = _first_subcommand(args)
+            if sub == "tool":
+                action, _ = _first_subcommand(rest)
+                if action in ("install", "upgrade", "uninstall"):
+                    return "installs or changes global tools (uv tool)"
+        elif name in ("winget", "choco", "chocolatey", "scoop", "brew"):
+            sub, _ = _first_subcommand(args)
+            if sub in ("install", "upgrade", "uninstall", "remove", "reinstall", "tap"):
+                return f"installs or changes system software ({name})"
+        elif name in ("apt", "apt-get", "dnf", "yum", "zypper", "apk", "pkg"):
+            sub, _ = _first_subcommand(args)
+            if sub in ("install", "remove", "purge", "upgrade", "dist-upgrade", "full-upgrade",
+                       "autoremove", "add", "del"):
+                return f"installs or changes system packages ({name})"
+        elif name == "pacman":
+            # -S / -R / -U mutate packages unless combined with query/search flags (-Ss, -Si, -Sg, -Sl, -Sp).
+            for arg in args:
+                if arg.startswith("-") and not arg.startswith("--") and any(c in arg[1:] for c in "SRU"):
+                    if not ("S" in arg[1:] and any(c in arg[1:] for c in "siglp")):
+                        return "installs or changes system packages (pacman)"
+        elif name in ("conda", "mamba", "micromamba"):
+            sub, rest = _first_subcommand(args)
+            if sub in ("create", "install", "update", "remove", "uninstall") and not _conda_prefix_inside(rest, cwd, ws):
+                return f"installs or modifies global conda environments ({name})"
+        if tokens and tokens[0] in ("cd", "pushd"):
+            target = next((t for t in tokens[1:] if not t.startswith("-")), "~")
+            dest = _cd_target(target, cwd)
+            if dest is not None and ws.contains(dest):
+                cwd = dest
+    return None
+
+
 def guard_command(command: str, ws: Workspace, approver: Approver | None, extra_reason: str = "") -> None:
     """Application-level approval heuristics, never an OS sandbox for arbitrary shell code."""
     ending = ends_familiar(command)
@@ -445,15 +932,44 @@ def guard_command(command: str, ws: Workspace, approver: Approver | None, extra_
             f"the command refers to {protected}, the user's own checkout. You work in an isolated copy at "
             f"{ws.root}; use relative paths instead."
         )
+    temp_why = system_temp_reason(command, ws)
+    if temp_why is not None:
+        raise ToolError(f"not run: this command {temp_why}")
+    dup_venv = duplicate_venv_reason(command, ws)
+    if dup_venv is not None:
+        raise ToolError(f"not run: this command {dup_venv}")
+    global_mut = global_mutation_reason(command)
+    if global_mut is not None:
+        raise ToolError(f"not run: this command {global_mut}")
+    reasons: list[str] = []
+    kind = "command"
     escaped = outside_path(command, ws)
-    reason = (f"leaves the working directory {ws.root} or accesses an outside path; "
-              f"triggering command fragment: {escaped!r}; "
-              "Bash is not an OS sandbox and this command can read or change files outside it"
-              if escaped is not None else risk_of(command))
+    if escaped is not None:
+        reasons.append(
+            f"leaves the working directory {ws.root} or accesses an outside path; "
+            f"triggering command fragment: {escaped!r}; "
+            "Bash is not an OS sandbox and this command can read or change files outside it"
+        )
+    global_inst = global_install_reason(command, ws)
+    if global_inst is not None:
+        reasons.append(global_inst)
+        kind = GLOBAL_INSTALL  # stricter kind always wins when combined with other approval reasons
+    if escaped is None:
+        risk = risk_of(command)
+        if risk is not None:
+            reasons.append(risk)
     if extra_reason:
-        reason = f"{reason}; {extra_reason}" if reason else extra_reason
-    if reason is not None and (approver is None or not approver(command, reason)):
-        raise ToolError(f"the user did not approve this command because it {reason}.")
+        reasons.append(extra_reason)
+    if reasons:
+        reason = "; ".join(reasons)
+        if approver is None:
+            approved = False
+        elif kind == "command":
+            approved = bool(approver(command, reason))
+        else:
+            approved = bool(approver(command, reason, kind=kind))
+        if not approved:
+            raise ToolError(f"the user did not approve this command because it {reason}.")
 
 
 _PLAIN_PATH = re.compile(r"[A-Za-z0-9._/-]+")

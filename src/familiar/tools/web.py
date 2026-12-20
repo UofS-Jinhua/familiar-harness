@@ -37,18 +37,22 @@ dropped, the ``<article>`` (else ``<main>``) part preferred when a page marks on
 on does not download the page again.
 """
 
+import ipaddress
 import math
 import re
+import socket
 import threading
 import time
+import unicodedata
 from collections import OrderedDict
-from collections.abc import Callable
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field, replace
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urljoin, urlsplit
 
+import httpcore
 import httpx
 import yaml
 
@@ -89,6 +93,7 @@ FALLBACK_MIN_RESULTS = 3  # fewer results than this (or than were asked for) and
 PAID_WEB = "paid_web"  # the approval kind prefix of a consent-gated web call
 USER_AGENT = f"Mozilla/5.0 (compatible; Familiar/{__version__})"
 TIMEOUT = 30.0
+MAX_REDIRECTS = 10
 MAX_DOWNLOAD = 25 * 1024 * 1024  # a long paper's PDF fits
 PAGE_CHARS = 10_000  # one WebFetch result; a page longer than this is read in parts
 MAX_RESULTS = 10
@@ -98,6 +103,11 @@ COOLDOWN = 60.0  # seconds DuckDuckGo is left alone after refusing; doubled each
 COOLDOWN_MAX = 600.0
 SEARCH_CACHE_SECONDS = 30 * 60.0  # the same words asked of DuckDuckGo again are answered from memory
 CACHED_SEARCHES = 120
+_FAKE_IP = ipaddress.ip_network("198.18.0.0/15")  # RFC 2544; also used by Clash/mihomo TUN fake-ip
+_NAT64 = ipaddress.ip_network("64:ff9b::/96")  # RFC 6052 well-known NAT64 prefix
+_NAT64_LOCAL = ipaddress.ip_network("64:ff9b:1::/48")  # RFC 8215 local-use NAT64
+_FETCH_LOCAL_SUFFIXES = (".local", ".localhost", ".lan", ".internal", ".home.arpa", ".ts.net", ".localdomain")
+_NUMERIC_LABEL = re.compile(r"^(?:0[xX][0-9a-fA-F]+|[0-9]+)$")
 
 
 def web_path() -> Path:
@@ -117,6 +127,65 @@ def _clamp_int(value: Any, default: int, low: int, high: int) -> int:
     except (TypeError, ValueError):
         return default
     return max(low, min(num, high))
+
+
+def _normalize_host(host: str) -> str:
+    """Canonical lowercase hostname or IP literal without brackets or trailing dots."""
+    value = host.strip().lower()
+    if value.startswith("[") and value.endswith("]"):
+        value = value[1:-1]
+    return value.rstrip(".")
+
+
+def _parse_ip(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
+    try:
+        return ipaddress.ip_address(host)
+    except ValueError:
+        return None
+
+
+def _valid_allow_host(host: str) -> bool:
+    if not host or any(ch in host for ch in " \t\r\n/*?#@\\"):
+        return False
+    if _parse_ip(host) is not None:
+        return True
+    return ":" not in host and "%" not in host
+
+
+def _clean_allow_hosts(raw: Any, *, strict: bool = False) -> list[str]:
+    if raw is None:
+        return []
+    if isinstance(raw, (str, bytes)) or not isinstance(raw, Iterable):
+        if strict:
+            raise ValueError("allow_hosts must be a list of hostnames or IP addresses")
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for entry in raw:
+        if not isinstance(entry, str):
+            if strict:
+                raise ValueError("each allow_hosts entry must be a string")
+            continue
+        host = _normalize_host(entry)
+        if not _valid_allow_host(host):
+            if strict:
+                raise ValueError(f"invalid allow_hosts entry: {entry!r} (expected a hostname or IP address)")
+            continue
+        if host not in seen:
+            seen.add(host)
+            out.append(host)
+    return out
+
+
+def _host_in_allowlist(url: str, allow_hosts: Iterable[str]) -> bool:
+    allow_set = frozenset(_clean_allow_hosts(allow_hosts))
+    if not allow_set:
+        return False
+    try:
+        host = urlsplit(url).hostname or ""
+    except ValueError:
+        return False
+    return _normalize_host(host) in allow_set
 
 
 @dataclass
@@ -148,6 +217,7 @@ class WebSettings:
     providers: list[SearchProvider] | None = None  # ordered priority list; None derives from search + fallback
     default_results: int = DEFAULT_RESULTS  # default max_results when WebSearch omits it (1..MAX_RESULTS)
     fallback_min_results: int = FALLBACK_MIN_RESULTS  # fall back below this many results (0..MAX_RESULTS; 0 = errors only)
+    allow_hosts: list[str] = field(default_factory=list)  # local/private hostnames or IPs WebFetch may read
 
     def __post_init__(self) -> None:
         if self.providers is not None:
@@ -195,6 +265,7 @@ class WebSettings:
         enabled = bool(data.get("enabled", True))
         default_results = _clamp_int(data.get("default_results"), DEFAULT_RESULTS, 1, MAX_RESULTS)
         fallback_min = _clamp_int(data.get("fallback_min_results"), FALLBACK_MIN_RESULTS, 0, MAX_RESULTS)
+        allow_hosts = _clean_allow_hosts(data.get("allow_hosts"))
         raw_providers = data.get("providers")
         if isinstance(raw_providers, list):
             parsed: list[SearchProvider] = []
@@ -217,11 +288,11 @@ class WebSettings:
                     seen.add(p.backend)
                     parsed.append(p)
             return cls(enabled=enabled, providers=parsed, default_results=default_results,
-                       fallback_min_results=fallback_min)
+                       fallback_min_results=fallback_min, allow_hosts=allow_hosts)
         settings = cls(enabled=enabled, search=str(data.get("search") or "duckduckgo"),
                        url=str(data.get("url") or ""), api_key_env=str(data.get("api_key_env") or ""),
                        fallback=str(data.get("fallback") or ""), default_results=default_results,
-                       fallback_min_results=fallback_min)
+                       fallback_min_results=fallback_min, allow_hosts=allow_hosts)
         if settings.search not in BACKENDS:
             settings.search = "duckduckgo"
         if settings.fallback not in FALLBACKS:
@@ -235,6 +306,7 @@ class WebSettings:
             raise ValueError(f"fallback_min_results must be between 0 and {MAX_RESULTS}")
         self.default_results = int(self.default_results)
         self.fallback_min_results = int(self.fallback_min_results)
+        self.allow_hosts = _clean_allow_hosts(self.allow_hosts, strict=True)
         if self.providers is not None:
             seen: set[str] = set()
             cleaned: list[SearchProvider] = []
@@ -268,12 +340,14 @@ class WebSettings:
             entries.append(item)
         path = web_path()
         path.parent.mkdir(parents=True, exist_ok=True)
-        data = {
+        data: dict[str, Any] = {
             "enabled": self.enabled,
             "providers": entries,
             "default_results": self.default_results,
             "fallback_min_results": self.fallback_min_results,
         }
+        if self.allow_hosts:
+            data["allow_hosts"] = list(self.allow_hosts)
         path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
 
     @property
@@ -306,30 +380,157 @@ _VOID = frozenset({"area", "base", "br", "col", "embed", "hr", "img", "input", "
 _BLOCK = frozenset({"p", "div", "section", "article", "main", "header", "ul", "ol", "dl", "dt", "dd", "table",
                     "tr", "blockquote", "figure", "figcaption", "details", "summary", "br", "hr", "address"})
 _MAIN = ("article", "main")  # the first of these that holds real text is the page's content
+_IMAGE_BIT = 1 << len(_MAIN)  # image alt pieces do not count toward the _MAIN prose length threshold
+ALT_MAX_CHARS = 200
+MATH_ALT_MAX_CHARS = 600
+_IMG_NOISE_EXACT = frozenset({
+    "image", "img", "photo", "picture", "pic", "figure", "fig", "graphic",
+    "illustration", "chart", "diagram", "banner", "header", "hero", "cover",
+    "thumbnail", "thumb", "avatar", "icon", "logo", "badge", "button", "arrow",
+    "bullet", "divider", "separator", "spacer", "placeholder", "loading", "spinner",
+    "close", "menu", "search", "share", "play", "pause", "next", "prev", "previous",
+    "图片", "插图", "配图", "照片", "封面", "头像", "图标", "徽章", "二维码", "占位图", "加载中",
+})
+_IMG_NOISE_SUFFIX = (
+    " logo", " icon", " avatar", " favicon", " badge", " banner", " thumbnail",
+    " spacer", " placeholder", " spinner", " loading", " divider",
+    "头像", "图标", "二维码", "占位图",
+)
+_IMG_FILENAME = re.compile(
+    r"^[\w./ -]+\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif|tiff?)$",
+    re.IGNORECASE,
+)
+_IMG_GENERIC_NUMBERED = re.compile(
+    r"^(?:image|img|photo|picture|pic|slide|screenshot|图片|插图|照片)\s*[-_#]?\s*\d+$",
+    re.IGNORECASE,
+)
+_BADGE_SRC = re.compile(
+    r"(?:^|//)(?:img\.shields\.io|shields\.io|badgen\.net|badge\.fury\.io)/|[/.]shields\.io/|/badge(?:s)?(?:/|\.)",
+    re.IGNORECASE,
+)
+_LATEX_STYLE = re.compile(r"^\{\s*\\(?:displaystyle|textstyle|scriptstyle)\b\s*")
+_IMG_PATH_EXT = re.compile(r"\.(?:png|jpe?g|gif|webp|svg|bmp|ico|avif|tiff?)$", re.IGNORECASE)
+_OPENING_PUNCT = frozenset("([{\"'“‘「『【（《")
+_TRAILING_PUNCT = frozenset(".,;:!?)]}。，；：！？、》」』】）")
+
+
+def _tiny_dimension(value: str | None) -> bool:
+    if not value:
+        return False
+    text = value.strip().lower().removesuffix("px").strip()
+    return text.isdigit() and int(text) <= 1
+
+
+def _is_emoji_alt(alt: str) -> bool:
+    if not alt or len(alt) > 8:
+        return False
+    has_symbol = False
+    for ch in alt:
+        cat = unicodedata.category(ch)
+        if cat == "So":
+            has_symbol = True
+        elif cat not in ("Cf", "Mn", "Sk") and ch not in "\u200d\ufe0f\u20e3":
+            return False
+    return has_symbol
+
+
+def _strip_latex_wrapper(alt: str) -> str:
+    """Unwrap an outer ``{\\displaystyle ...}`` when the opening brace closes at the very end."""
+    match = _LATEX_STYLE.match(alt)
+    if not match or not alt.endswith("}"):
+        return alt
+    depth = 0
+    for idx, ch in enumerate(alt):
+        if ch == "{" and (idx == 0 or alt[idx - 1] != "\\"):
+            depth += 1
+        elif ch == "}" and (idx == 0 or alt[idx - 1] != "\\"):
+            depth -= 1
+            if depth == 0 and idx < len(alt) - 1:
+                return alt
+    return alt[match.end():-1].strip() if depth == 0 else alt
+
+
+def _img_alt(attrs: dict[str, str | None]) -> tuple[str, str, str] | None:
+    """Classify an ``<img>`` tag's alt text: ``(kind, display, raw)`` or ``None`` to drop it.
+
+    *kind* is ``"emoji"`` (emit verbatim), ``"math"`` (``$...$`` without truncation), or ``"image"``
+    (``[image: ...]`` with brackets replaced so alt text cannot forge Markdown links). Never emits ``src``.
+    """
+    if (attrs.get("aria-hidden") or "").strip().lower() == "true":
+        return None
+    if (attrs.get("role") or "").strip().lower() in ("presentation", "none"):
+        return None
+    if _tiny_dimension(attrs.get("width")) or _tiny_dimension(attrs.get("height")):
+        return None
+    alt = " ".join((attrs.get("alt") or "").split())
+    if not alt:
+        return None
+    if _is_emoji_alt(alt):
+        return "emoji", alt, alt
+    classes = (attrs.get("class") or "").lower().split()
+    is_math = bool(_LATEX_STYLE.match(alt)) or (
+        any(c.startswith("mwe-math-") or c in ("tex", "math") for c in classes)
+        and any(ch in alt for ch in "\\=^_")
+    )
+    if is_math:
+        if len(alt) > MATH_ALT_MAX_CHARS:
+            return None  # truncated LaTeX is worse than omitting it
+        inner = _strip_latex_wrapper(alt)
+        if not inner:
+            return None
+        return "math", f"${inner}$", inner
+    src = (attrs.get("src") or "").strip()
+    if src and _BADGE_SRC.search(src):
+        return None
+    if not any(ch.isalpha() for ch in alt):
+        return None
+    low = alt.casefold()
+    if low in _IMG_NOISE_EXACT or _IMG_GENERIC_NUMBERED.match(alt) or _IMG_FILENAME.match(alt):
+        return None
+    if len(alt) <= 32 and low.endswith(_IMG_NOISE_SUFFIX):
+        return None
+    if len(alt) > ALT_MAX_CHARS:
+        alt = alt[:ALT_MAX_CHARS - 1].rstrip() + "…"
+    safe = alt.replace("[", "(").replace("]", ")")
+    return "image", f"[image: {safe}]", alt
 
 
 class _TextExtractor(HTMLParser):
-    """Readable text of a page: block structure, headings, list items, links, tables."""
+    """Readable text of a page: block structure, headings, list items, links, tables, meaningful img alt."""
 
     def __init__(self, base_url: str):
         super().__init__(convert_charrefs=True)
         self.base_url = base_url
-        self.pieces: list[tuple[str, int]] = []  # (text, bit n set inside _MAIN[n])
+        self.pieces: list[tuple[str, int]] = []  # (text, bit n set inside _MAIN[n]; _IMAGE_BIT for img alt)
         self.title = ""
         self._skip: list[str] = []
         self._inside = {tag: 0 for tag in _MAIN}
         self._pre = 0
         self._in_title = False
-        self._links: list[tuple[str, int]] = []
+        self._got_title = False
+        self._links: list[list[Any]] = []  # [href, piece start index, fallback alt]
+        self._figures: list[dict[str, Any]] = []  # open <figure>: {"images": [(idx, display, raw)], "caption": [str]}
+        self._figcaption = 0
+        self._need_space = False
 
     def _where(self) -> int:
         return sum(1 << n for n, tag in enumerate(_MAIN) if self._inside[tag])
 
-    def _emit(self, text: str) -> None:
-        self.pieces.append((text, self._where()))
+    def _emit(self, text: str, *, flags: int = 0) -> int:
+        self.pieces.append((text, self._where() | flags))
+        return len(self.pieces) - 1
+
+    def _emit_inline_image(self, display: str, raw: str, *, track_figure: bool) -> None:
+        prev = self.pieces[-1][0] if self.pieces else ""
+        prefix = " " if prev and not prev[-1].isspace() and prev[-1] not in _OPENING_PUNCT else ""
+        piece = prefix + display
+        idx = self._emit(piece, flags=_IMAGE_BIT)
+        self._need_space = True
+        if track_figure and self._figures:
+            self._figures[-1]["images"].append((idx, piece, raw))
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag == "title":
+        if tag == "title" and not self._got_title and set(self._skip) <= {"head"}:
             self._in_title = True
         if tag == "body" and "head" in self._skip:
             self._skip.clear()  # HTML lets a page leave </head> out
@@ -342,63 +543,134 @@ class _TextExtractor(HTMLParser):
             return
         if tag in self._inside:
             self._inside[tag] += 1
+        if tag == "figure":
+            self._figures.append({"images": [], "caption": []})
+        elif tag == "figcaption":
+            self._figcaption += 1
         if tag == "pre":
             self._pre += 1
+            self._need_space = False
             self._emit("\n```\n")
         elif re.fullmatch(r"h[1-6]", tag):
+            self._need_space = False
             self._emit("\n\n" + "#" * int(tag[1]) + " ")
         elif tag == "li":
+            self._need_space = False
             self._emit("\n- ")
         elif tag in ("td", "th"):
+            self._need_space = False
             self._emit(" | ")
         elif tag in _BLOCK:
+            self._need_space = False
             self._emit("\n")
         elif tag == "a":
             href = dict(attrs).get("href") or ""
-            self._links.append((href, len(self.pieces)))
+            self._links.append([href, len(self.pieces), None])
+        elif tag == "img":
+            parsed = _img_alt(dict(attrs))
+            if parsed is None:
+                return
+            kind, display, raw = parsed
+            if kind == "emoji":
+                self._emit(display)
+                self._need_space = False
+            elif self._links:
+                if not self._links[-1][2]:
+                    self._links[-1][2] = (kind, display, raw)
+            else:
+                self._emit_inline_image(display, raw, track_figure=(kind == "image"))
 
     def handle_endtag(self, tag: str) -> None:
-        if tag == "title":
+        if tag == "title" and self._in_title:
             self._in_title = False
+            if self.title.strip():
+                self._got_title = True
         if self._skip:
             if tag in self._skip:
                 del self._skip[len(self._skip) - 1 - self._skip[::-1].index(tag):]
             return
         if self._inside.get(tag):
             self._inside[tag] -= 1
+        if tag == "figcaption" and self._figcaption:
+            self._figcaption -= 1
+        elif tag == "figure" and self._figures:
+            fig = self._figures.pop()
+            caption = " ".join("".join(fig["caption"]).split()).casefold()
+            if caption:
+                for idx, piece, raw in fig["images"]:
+                    if idx < len(self.pieces) and self.pieces[idx][0] == piece and raw.casefold() in caption:
+                        self.pieces[idx] = ("", self.pieces[idx][1])
         if tag == "pre" and self._pre:
             self._pre -= 1
+            self._need_space = False
             self._emit("\n```\n")
         elif re.fullmatch(r"h[1-6]", tag) or tag in _BLOCK:
+            self._need_space = False
             self._emit("\n")
         elif tag == "a" and self._links:
-            href, start = self._links.pop()
-            self._link(href, start)
+            href, start, fallback_alt = self._links.pop()
+            self._link(href, start, fallback_alt)
 
-    def _link(self, href: str, start: int) -> None:
+    def _link(self, href: str, start: int, fallback: tuple[str, str, str] | None = None) -> None:
         text = " ".join("".join(p for p, _ in self.pieces[start:]).split())
+        used_fallback = False
+        if not text and fallback is not None:
+            kind, display, raw = fallback
+            used_fallback = True
+            text = (display if kind == "math" else raw).replace("[", "(").replace("]", ")")
+        else:
+            kind = display = raw = ""
         href = href.strip()
         if not text or not href or href.startswith(("#", "javascript:", "mailto:")):
+            if used_fallback:
+                self.pieces[start:] = []
+                self._emit_inline_image(display, raw, track_figure=(kind == "image"))
             return
         url = urljoin(self.base_url, href)
+        if used_fallback and _IMG_PATH_EXT.search(urlsplit(url).path):
+            self.pieces[start:] = []
+            self._emit_inline_image(display, raw, track_figure=(kind == "image"))
+            return
         if not url.startswith(("http://", "https://")) or len(text) > 200:
+            if used_fallback:
+                self.pieces[start:] = []
+                self._emit_inline_image(display, raw, track_figure=(kind == "image"))
             return
         where = self.pieces[start][1] if start < len(self.pieces) else self._where()
-        self.pieces[start:] = [(f"[{text}]({url})", where)]
+        if used_fallback:
+            where |= _IMAGE_BIT
+            prev = self.pieces[start - 1][0] if start > 0 else ""
+            prefix = " " if prev and not prev[-1].isspace() and prev[-1] not in _OPENING_PUNCT else ""
+            self.pieces[start:] = [(f"{prefix}[{text}]({url})", where)]
+            self._need_space = True
+        else:
+            self.pieces[start:] = [(f"[{text}]({url})", where)]
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
             self.title += data
-        if self._skip or self._in_title:
             return
-        self._emit(data if self._pre else re.sub(r"\s+", " ", data))
+        if self._skip:
+            return
+        if self._figcaption and self._figures:
+            self._figures[-1]["caption"].append(data)
+        if self._pre:
+            self._emit(data)
+            return
+        collapsed = re.sub(r"\s+", " ", data)
+        if self._need_space and collapsed:
+            if not collapsed[0].isspace() and collapsed[0] not in _TRAILING_PUNCT:
+                collapsed = " " + collapsed
+            self._need_space = False
+        self._emit(collapsed)
 
     def text(self) -> str:
         chosen = "".join(p for p, _ in self.pieces)
         for n in range(len(_MAIN)):
-            part = "".join(p for p, where in self.pieces if where & (1 << n))
-            if len(part.strip()) >= 200:
-                chosen = part
+            mask = 1 << n
+            prose = "".join(p for p, where in self.pieces if (where & mask) and not (where & _IMAGE_BIT))
+            if len(prose.strip()) >= 200:
+                chosen = "".join(p for p, where in self.pieces if where & mask)
                 break
         lines = [line.rstrip() for line in chosen.splitlines()]
         out = re.sub(r"\n{3,}", "\n\n", "\n".join(line if line.strip() else "" for line in lines))
@@ -440,6 +712,150 @@ class FetchFailed(ToolError):
     """The page could not be downloaded (unreachable, or an HTTP error), as opposed to being the wrong kind."""
 
 
+class FetchBlocked(ToolError):
+    """WebFetch refused a local or private address (never falls back to cloud fetchers)."""
+
+
+def _is_blocked_ip(addr: ipaddress.IPv4Address | ipaddress.IPv6Address, *, allow_fake_ip: bool = False) -> bool:
+    if isinstance(addr, ipaddress.IPv6Address):
+        if addr.ipv4_mapped is not None:
+            addr = addr.ipv4_mapped
+        elif addr in _NAT64:
+            addr = ipaddress.IPv4Address(int(addr) & 0xFFFFFFFF)
+        elif addr in _NAT64_LOCAL:
+            return True
+    if allow_fake_ip and isinstance(addr, ipaddress.IPv4Address) and addr in _FAKE_IP:
+        return False
+    return (not addr.is_global or addr.is_multicast or addr.is_private
+            or addr.is_loopback or addr.is_link_local or addr.is_reserved or addr.is_unspecified)
+
+
+def _looks_like_nonstandard_ip(host: str) -> bool:
+    labels = host.split(".")
+    return bool(labels) and all(_NUMERIC_LABEL.fullmatch(label) for label in labels)
+
+
+def _blocked_message(host: str, *, redirect: bool = False) -> str:
+    if redirect:
+        return f"WebFetch refused a redirect to local or private address {host!r}"
+    return (f"WebFetch refuses local or private address {host!r} "
+            "(use ViewPage for local pages, or add the host to allow_hosts in web.yaml)")
+
+
+def _check_literal_host(raw_host: str, *, redirect: bool = False) -> None:
+    host = _normalize_host(raw_host)
+    if not host or "%" in raw_host:
+        raise FetchBlocked(_blocked_message(raw_host, redirect=redirect))
+    addr = _parse_ip(host)
+    if addr is not None:
+        if _is_blocked_ip(addr, allow_fake_ip=False):
+            raise FetchBlocked(_blocked_message(host, redirect=redirect))
+        return
+    if _looks_like_nonstandard_ip(host):
+        raise FetchBlocked(_blocked_message(host, redirect=redirect))
+    if host == "localhost" or host.endswith(_FETCH_LOCAL_SUFFIXES) or "." not in host:
+        raise FetchBlocked(_blocked_message(host, redirect=redirect))
+
+
+class _GuardedBackend(httpcore.SyncBackend):
+    """Resolve DNS at connect time, verify every IP, and connect directly to a verified IP (anti-rebinding)."""
+
+    def __init__(self, allow_hosts: frozenset[str], state: dict[str, bool | None]):
+        super().__init__()
+        self._allow_hosts = allow_hosts
+        self._state = state
+
+    def connect_tcp(
+        self,
+        host: str,
+        port: int,
+        timeout: float | None = None,
+        local_address: str | None = None,
+        socket_options: Any = None,
+    ) -> httpcore.NetworkStream:
+        norm = _normalize_host(host)
+        if norm in self._allow_hosts and self._state.get("all_hops_allowed") is True:
+            return super().connect_tcp(
+                host, port, timeout=timeout, local_address=local_address, socket_options=socket_options,
+            )
+        _check_literal_host(host)
+        is_ip_literal = _parse_ip(norm) is not None
+        try:
+            infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+        except socket.gaierror as e:
+            raise httpcore.ConnectError(str(e)) from e
+        if not infos:
+            raise httpcore.ConnectError(f"could not resolve {host}")
+        verified: list[str] = []
+        for _, _, _, _, sockaddr in infos:
+            ip_str = str(sockaddr[0])
+            addr = _parse_ip(ip_str)
+            if addr is None or _is_blocked_ip(addr, allow_fake_ip=not is_ip_literal):
+                raise FetchBlocked(_blocked_message(norm))
+            if ip_str not in verified:
+                verified.append(ip_str)
+        last_error: Exception | None = None
+        for ip_str in verified:
+            try:
+                return super().connect_tcp(
+                    ip_str, port, timeout=timeout, local_address=local_address, socket_options=socket_options,
+                )
+            except (httpcore.ConnectError, httpcore.ConnectTimeout) as e:
+                last_error = e
+        assert last_error is not None
+        raise last_error
+
+
+def _fetch_client(allow_hosts: Iterable[str] = ()) -> httpx.Client:
+    """HTTP client for WebFetch: keeps env proxies, checks every hop, and verifies DNS at connect time."""
+    allow_set = frozenset(_clean_allow_hosts(allow_hosts))
+    state: dict[str, bool | None] = {"all_hops_allowed": None}
+
+    def on_request(request: httpx.Request) -> None:
+        if request.url.scheme not in ("http", "https"):
+            raise FetchBlocked("WebFetch only supports http:// and https:// URLs")
+        raw_host = request.url.host
+        norm = _normalize_host(raw_host)
+        redirect = state["all_hops_allowed"] is not None
+        if norm in allow_set:
+            if not redirect:
+                state["all_hops_allowed"] = True
+                return
+            if state["all_hops_allowed"]:
+                return
+            raise FetchBlocked(_blocked_message(norm, redirect=True))
+        state["all_hops_allowed"] = False
+        _check_literal_host(raw_host, redirect=redirect)
+        # Under an HTTP proxy, SyncBackend connects to the proxy rather than the destination host.
+        # Do a best-effort local DNS check here; resolution failure is treated as unknown (corporate DNS).
+        if client._transport_for_url(request.url) is not client._transport:
+            port = request.url.port or (443 if request.url.scheme == "https" else 80)
+            is_ip_literal = _parse_ip(norm) is not None
+            try:
+                infos = socket.getaddrinfo(raw_host, port, type=socket.SOCK_STREAM)
+            except socket.gaierror:
+                return
+            for _, _, _, _, sockaddr in infos:
+                addr = _parse_ip(str(sockaddr[0]))
+                if addr is None or _is_blocked_ip(addr, allow_fake_ip=not is_ip_literal):
+                    raise FetchBlocked(_blocked_message(norm, redirect=redirect))
+
+    client = httpx.Client(
+        follow_redirects=True,
+        max_redirects=MAX_REDIRECTS,
+        timeout=TIMEOUT,
+        headers={"User-Agent": USER_AGENT},
+        event_hooks={"request": [on_request]},
+    )
+    pool = getattr(getattr(client, "_transport", None), "_pool", None)
+    if pool is None or not hasattr(pool, "_network_backend"):
+        client.close()
+        raise RuntimeError("httpx transport pool does not expose _network_backend; SSRF guard cannot be installed")
+    pool._network_backend = _GuardedBackend(allow_set, state)
+    client._familiar_fetch_state = state  # type: ignore[attr-defined]
+    return client
+
+
 def _normalize_url(url: str) -> str:
     if not re.match(r"^https?://", url, re.I) and re.match(r"^[\w.-]+\.[a-z]{2,}(/|$)", url, re.I):
         return "https://" + url
@@ -450,11 +866,22 @@ def _fetch_endpoint(backend: str) -> str:
     return {"exa": EXA_CONTENTS, "tavily": TAVILY_EXTRACT, "deepseek": DEEPSEEK_FETCH}.get(backend, "")
 
 
-def fetch_page(url: str, client: httpx.Client) -> tuple[str, str, str]:
+def fetch_page(url: str, client: httpx.Client | None = None, *, allow_hosts: Iterable[str] = ()) -> tuple[str, str, str]:
     """``(final url, title, text)`` of a web page, PDF or text file."""
     url = _normalize_url(url)
     if not re.match(r"^https?://", url, re.I):
         raise ToolError("WebFetch needs an http:// or https:// URL")
+    if client is None:
+        with _fetch_client(allow_hosts) as guarded:
+            return fetch_page(url, guarded, allow_hosts=allow_hosts)
+    guard_state = getattr(client, "_familiar_fetch_state", None)
+    if isinstance(guard_state, dict):
+        guard_state["all_hops_allowed"] = None
+    else:
+        allow_set = frozenset(_clean_allow_hosts(allow_hosts))
+        raw_host = urlsplit(url).hostname or ""
+        if _normalize_host(raw_host) not in allow_set:
+            _check_literal_host(raw_host)
     try:
         with client.stream("GET", url) as response:
             chunks, size = [], 0
@@ -464,6 +891,8 @@ def fetch_page(url: str, client: httpx.Client) -> tuple[str, str, str]:
                     raise ToolError(f"{url} is larger than {MAX_DOWNLOAD // (1024 * 1024)} MB")
                 chunks.append(chunk)
             data = b"".join(chunks)
+    except (httpx.InvalidURL, httpx.UnsupportedProtocol) as e:
+        raise FetchBlocked(f"WebFetch refused {url!r}: {e}") from None
     except httpx.HTTPError as e:
         raise FetchFailed(f"could not fetch {url}: {e}") from None
     final = str(response.url)
@@ -957,8 +1386,8 @@ def make_web_tools(settings: WebSettings | None, approver: Callable[..., bool] |
         failure: ToolError | None = None
         page = None
         try:
-            with _client() as client:
-                page = fetch_page(url, client)
+            with _fetch_client(settings.allow_hosts) as client:
+                page = fetch_page(url, client, allow_hosts=settings.allow_hosts)
         except FetchFailed as e:
             failure = e
         if page is not None and page[2].strip():
@@ -969,7 +1398,7 @@ def make_web_tools(settings: WebSettings | None, approver: Callable[..., bool] |
                 raise failure
             return (*page, "direct")
         normalized = _normalize_url(url)
-        target_local = is_local_url(normalized)
+        target_local = is_local_url(normalized) or _host_in_allowlist(normalized, settings.allow_hosts)
         why = str(failure) if failure else "the page has no readable text without JavaScript"
         fetch_errors: list[str] = []
         for provider in fetchers:
@@ -1076,6 +1505,7 @@ def describe_settings(settings: WebSettings) -> dict[str, Any]:
         ],
         "default_results": settings.default_results,
         "fallback_min_results": settings.fallback_min_results,
+        "allow_hosts": list(settings.allow_hosts),
         "max_results": MAX_RESULTS,
         "stored_keys": stored_keys,
         "fallback": settings.fallback,
